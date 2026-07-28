@@ -1,0 +1,662 @@
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import aaf2
+from aaf2.ama import get_wave_fmt
+
+from aaf_to_rpp_lib import (
+    audio_slot_channel_index,
+    convert_aaf_to_rpp,
+    file_url_to_path,
+    list_compositions,
+    load_channel_map,
+    rate_to_float,
+    reaper_channel_mode,
+    resolve_media,
+    select_compositions,
+    units_to_seconds,
+    write_rpp,
+)
+
+
+def write_wav(path: Path) -> None:
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(48000)
+        wav.writeframes(b"\x00\x00\x00\x00" * 48000)
+
+
+def create_linked_audio_aaf(aaf_path: Path, media_path: Path) -> None:
+    with aaf2.open(str(aaf_path), "w") as f:
+        source_mob = f.create.SourceMob("Dialogue Source")
+        f.content.mobs.append(source_mob)
+        descriptor = f.create.WAVEDescriptor()
+        descriptor["Length"].value = 48000 * 10
+        descriptor["SampleRate"].value = 48000
+        descriptor["Summary"].value = get_wave_fmt(str(media_path))
+        locator = f.create.NetworkLocator()
+        locator["URLString"].value = media_path.as_uri()
+        descriptor["Locator"].append(locator)
+        source_mob.descriptor = descriptor
+        source_slot = source_mob.create_empty_slot(edit_rate=48000, media_kind="sound", slot_id=1)
+        source_slot.segment.length = 48000 * 10
+        second_source_slot = source_mob.create_empty_slot(edit_rate=48000, media_kind="sound", slot_id=2)
+        second_source_slot.segment.length = 48000 * 10
+
+        master_mob = f.create.MasterMob("Dialogue Clip")
+        f.content.mobs.append(master_mob)
+        master_slot = master_mob.create_timeline_slot(edit_rate=48000, slot_id=1)
+        master_clip = f.create.SourceClip(media_kind="sound")
+        master_clip.mob = source_mob
+        master_clip.slot = source_slot
+        master_clip.start = 24000
+        master_clip.length = 48000
+        master_slot.segment = master_clip
+        second_master_slot = master_mob.create_timeline_slot(edit_rate=48000, slot_id=2)
+        second_master_clip = f.create.SourceClip(media_kind="sound")
+        second_master_clip.mob = source_mob
+        second_master_clip.slot = second_source_slot
+        second_master_clip.start = 24000
+        second_master_clip.length = 48000
+        second_master_slot.segment = second_master_clip
+
+        comp = f.create.CompositionMob("Mix Prep")
+        comp.usage = "Usage_TopLevel"
+        f.content.mobs.append(comp)
+        comp_slot = comp.create_sound_slot(edit_rate=48000)
+        comp_slot.name = "DX 1"
+        filler = f.create.Filler(media_kind="sound")
+        filler.length = 48000
+        comp_clip = f.create.SourceClip(media_kind="sound")
+        comp_clip.mob = master_mob
+        comp_clip.slot = master_slot
+        comp_clip.start = 0
+        comp_clip.length = 48000
+        comp_slot.segment.components.append(filler)
+        second_comp_clip = f.create.SourceClip(media_kind="sound")
+        second_comp_clip.mob = master_mob
+        second_comp_clip.slot = second_master_slot
+        second_comp_clip.start = 0
+        second_comp_clip.length = 48000
+
+        combiner_def = f.create.OperationDef(
+            "11111111-1111-1111-1111-111111111111",
+            "Audio Channel Combiner",
+        )
+        combiner_def.media_kind = "sound"
+        combiner_def.number_inputs = 2
+        f.dictionary.register_def(combiner_def)
+
+        combiner = f.create.OperationGroup(
+            combiner_def,
+            length=48000,
+            media_kind="sound",
+        )
+        combiner.segments.append(comp_clip)
+        combiner.segments.append(second_comp_clip)
+
+        gain_def = f.create.OperationDef(
+            "22222222-2222-2222-2222-222222222222",
+            "Mono Audio Gain",
+        )
+        gain_def.media_kind = "sound"
+        gain_def.number_inputs = 1
+        f.dictionary.register_def(gain_def)
+
+        gain = f.create.OperationGroup(
+            gain_def,
+            length=48000,
+            media_kind="sound",
+        )
+        gain.segments.append(combiner)
+        comp_slot.segment.components.append(gain)
+
+
+def write_mono_wav(path: Path) -> None:
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(48000)
+        wav.writeframes(b"\x00\x00" * 48000)
+
+
+def add_mono_source(f, name: str, media_path: Path):
+    """A mono file: source mob with a single audio slot."""
+    source_mob = f.create.SourceMob(name)
+    f.content.mobs.append(source_mob)
+    descriptor = f.create.WAVEDescriptor()
+    descriptor["Length"].value = 48000 * 10
+    descriptor["SampleRate"].value = 48000
+    descriptor["Summary"].value = get_wave_fmt(str(media_path))
+    locator = f.create.NetworkLocator()
+    locator["URLString"].value = media_path.as_uri()
+    descriptor["Locator"].append(locator)
+    source_mob.descriptor = descriptor
+    source_slot = source_mob.create_empty_slot(edit_rate=48000, media_kind="sound", slot_id=1)
+    source_slot.segment.length = 48000 * 10
+
+    master_mob = f.create.MasterMob(name)
+    f.content.mobs.append(master_mob)
+    master_slot = master_mob.create_timeline_slot(edit_rate=48000, slot_id=1)
+    master_clip = f.create.SourceClip(media_kind="sound")
+    master_clip.mob = source_mob
+    master_clip.slot = source_slot
+    master_clip.start = 0
+    master_clip.length = 48000 * 10
+    master_slot.segment = master_clip
+    return master_mob, master_slot
+
+
+def create_multi_composition_aaf(aaf_path: Path, media_path: Path) -> None:
+    """Two top-level compositions; the first has a transition and a mono
+    channel combiner whose second input names a slot the mob does not have -
+    exactly what Premiere writes for a mono clip on a stereo track."""
+    with aaf2.open(str(aaf_path), "w") as f:
+        master_mob, master_slot = add_mono_source(f, "Mono Take", media_path)
+
+        combiner_def = f.create.OperationDef(
+            "33333333-3333-3333-3333-333333333333", "Audio Channel Combiner"
+        )
+        combiner_def.media_kind = "sound"
+        combiner_def.number_inputs = 2
+        f.dictionary.register_def(combiner_def)
+
+        def make_clip(start):
+            clip = f.create.SourceClip(media_kind="sound")
+            clip.mob = master_mob
+            clip.slot = master_slot
+            clip.start = start
+            clip.length = 48000
+            return clip
+
+        def make_combiner(start):
+            group = f.create.OperationGroup(combiner_def, length=48000, media_kind="sound")
+            group.segments.append(make_clip(start))
+            phantom = make_clip(start)
+            # The slot Premiere points at does not exist on a mono mob.
+            phantom["SourceMobSlotID"].value = 2
+            group.segments.append(phantom)
+            return group
+
+        dissolve_def = f.create.OperationDef(
+            "44444444-4444-4444-4444-444444444444", "Audio Dissolve"
+        )
+        dissolve_def.media_kind = "sound"
+        dissolve_def.number_inputs = 2
+        f.dictionary.register_def(dissolve_def)
+
+        first = f.create.CompositionMob("Reel A")
+        first.usage = "Usage_TopLevel"
+        f.content.mobs.append(first)
+        slot = first.create_sound_slot(edit_rate=48000)
+        slot.name = "DX 1"
+        filler = f.create.Filler(media_kind="sound")
+        filler.length = 48000
+        transition = f.create.Transition(media_kind="sound", length=12000)
+        transition.cutpoint = 6000
+        transition["OperationGroup"].value = f.create.OperationGroup(
+            dissolve_def, length=12000, media_kind="sound"
+        )
+        slot.segment.components.append(filler)
+        slot.segment.components.append(make_combiner(0))
+        slot.segment.components.append(transition)
+        slot.segment.components.append(make_combiner(96000))
+
+        second = f.create.CompositionMob("Reel B")
+        second.usage = "Usage_TopLevel"
+        f.content.mobs.append(second)
+        second_slot = second.create_sound_slot(edit_rate=48000)
+        second_slot.name = "FX 1"
+        second_slot.segment.components.append(make_clip(0))
+
+
+def create_track_operation_aaf(aaf_path: Path, media_path: Path) -> None:
+    """A slot whose segment is an OperationGroup wrapping the sequence.
+
+    Premiere emits this for a track-level pan or gain; the timeline lives in the
+    group's single input, and a converter that only looks for a Sequence at slot
+    level loses the whole track.
+    """
+    with aaf2.open(str(aaf_path), "w") as f:
+        master_mob, master_slot = add_mono_source(f, "Take", media_path)
+
+        pan_def = f.create.OperationDef(
+            "55555555-5555-5555-5555-555555555555", "Audio Track Pan"
+        )
+        pan_def.media_kind = "sound"
+        pan_def.number_inputs = 1
+        f.dictionary.register_def(pan_def)
+
+        comp = f.create.CompositionMob("Reel")
+        comp.usage = "Usage_TopLevel"
+        f.content.mobs.append(comp)
+        slot = comp.create_sound_slot(edit_rate=48000)
+        slot.name = "Audio 1_L"
+
+        sequence = f.create.Sequence(media_kind="sound")
+        filler = f.create.Filler(media_kind="sound")
+        filler.length = 48000
+        sequence.components.append(filler)
+        clip = f.create.SourceClip(media_kind="sound")
+        clip.mob = master_mob
+        clip.slot = master_slot
+        clip.start = 0
+        clip.length = 48000
+        sequence.components.append(clip)
+
+        group = f.create.OperationGroup(pan_def, length=96000, media_kind="sound")
+        group.segments.append(sequence)
+        slot.segment = group
+
+
+def create_nested_source_sequence_aaf(aaf_path: Path, media_path: Path) -> None:
+    with aaf2.open(str(aaf_path), "w") as f:
+        source_mob, source_slot = add_mono_source(f, "File Source", media_path)
+
+        nested_mob = f.create.MasterMob("Nested Source")
+        f.content.mobs.append(nested_mob)
+        nested_slot = nested_mob.create_timeline_slot(edit_rate=48000, slot_id=1)
+        nested_sequence = f.create.Sequence(media_kind="sound")
+        filler = f.create.Filler(media_kind="sound")
+        filler.length = 96000
+        nested_clip = f.create.SourceClip(media_kind="sound")
+        nested_clip.mob = source_mob
+        nested_clip.slot = source_slot
+        nested_clip.start = 48000
+        nested_clip.length = 192000
+        nested_sequence.components.append(filler)
+        nested_sequence.components.append(nested_clip)
+        nested_slot.segment = nested_sequence
+
+        comp = f.create.CompositionMob("Nested Edit")
+        comp.usage = "Usage_TopLevel"
+        f.content.mobs.append(comp)
+        comp_slot = comp.create_sound_slot(edit_rate=48000)
+        comp_slot.name = "DX 1"
+        comp_clip = f.create.SourceClip(media_kind="sound")
+        comp_clip.mob = nested_mob
+        comp_clip.slot = nested_slot
+        comp_clip.start = 144000
+        comp_clip.length = 48000
+        comp_slot.segment.components.append(comp_clip)
+
+
+class TrackOperationTests(unittest.TestCase):
+    def test_track_wrapped_in_an_operation_group_survives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            media = root / "take.wav"
+            aaf = root / "wrapped.aaf"
+            rpp = root / "wrapped.rpp"
+            report_path = root / "wrapped.report.json"
+            write_mono_wav(media)
+            create_track_operation_aaf(aaf, media)
+
+            report = convert_aaf_to_rpp(aaf, rpp, report_path)
+            text = rpp.read_text(encoding="utf-8")
+
+        self.assertEqual(report["tracks"], 1)
+        self.assertEqual(report["items"], 1)
+        self.assertIn('NAME "Audio 1_L"', text)
+        self.assertIn("POSITION 1", text)
+
+        wrappers = [u for u in report["unsupported"] if u.get("component") == "track_operation"]
+        self.assertEqual(len(wrappers), 1)
+        self.assertEqual(wrappers[0]["reason"], "effects_ignored")
+        self.assertIn("Audio Track Pan", wrappers[0]["operations"])
+
+
+class _FakeProperty:
+    def __init__(self, value):
+        self.value = value
+
+
+class _FakeSlot:
+    def __init__(self, slot_id, physical):
+        self.slot_id = slot_id
+        self.media_kind = "sound"
+        self._properties = {"PhysicalTrackNumber": _FakeProperty(physical)}
+
+    def __getitem__(self, key):
+        return self._properties[key]
+
+
+class _FakeMob:
+    def __init__(self, slots):
+        self.slots = slots
+
+
+class CompositionSelectionTests(unittest.TestCase):
+    class _Composition:
+        def __init__(self, name):
+            self.name = name
+
+    def setUp(self) -> None:
+        self.compositions = [self._Composition(name) for name in ("Reel A", "Reel B", "Reel C")]
+
+    def test_all_is_the_default(self) -> None:
+        for selector in ("all", "ALL", "", None):
+            selected = select_compositions(self.compositions, selector)
+            self.assertEqual([name for name, _ in selected], ["Reel A", "Reel B", "Reel C"])
+
+    def test_index_and_name_select_one(self) -> None:
+        self.assertEqual(select_compositions(self.compositions, "2")[0][0], "Reel B")
+        self.assertEqual(select_compositions(self.compositions, "Reel C")[0][0], "Reel C")
+        self.assertEqual(select_compositions(self.compositions, "reel c")[0][0], "Reel C")
+
+    def test_unknown_selector_reports_what_is_available(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            select_compositions(self.compositions, "9")
+        self.assertIn("1..3", str(ctx.exception))
+        with self.assertRaises(ValueError) as ctx:
+            select_compositions(self.compositions, "Reel Z")
+        self.assertIn("Reel A", str(ctx.exception))
+
+
+class ChannelIndexTests(unittest.TestCase):
+    def test_physical_track_number_wins_over_slot_order(self) -> None:
+        slots = [_FakeSlot(slot_id=2, physical=5), _FakeSlot(slot_id=3, physical=6)]
+        mob = _FakeMob(slots)
+        self.assertEqual(audio_slot_channel_index(mob, slots[0]), 5)
+        self.assertEqual(audio_slot_channel_index(mob, slots[1]), 6)
+
+    def test_slot_order_is_the_fallback_when_unset(self) -> None:
+        slots = [_FakeSlot(slot_id=2, physical=0), _FakeSlot(slot_id=3, physical=0)]
+        mob = _FakeMob(slots)
+        self.assertEqual(audio_slot_channel_index(mob, slots[0]), 1)
+        self.assertEqual(audio_slot_channel_index(mob, slots[1]), 2)
+
+
+def one_track_timeline(clips):
+    return {"tracks": [{"name": "Audio 2", "composition": "Reel A", "clips": clips}]}
+
+
+def clip(name, path, has_locator=True, channels=(1,), mode=3):
+    return {
+        "name": name,
+        "has_locator": has_locator,
+        "source_path": path,
+        "source_channels": list(channels),
+        "channel_mode": mode,
+    }
+
+
+class MediaResolutionTests(unittest.TestCase):
+    def test_relinks_by_file_name_ignoring_case_and_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            takes = Path(tmp) / "delivered" / "21_05"
+            takes.mkdir(parents=True)
+            media = takes / "TAKE_A.WAV"
+            write_mono_wav(media)
+
+            timeline = one_track_timeline([clip("a", r"X:\edit-machine\take_a.wav")])
+            out = resolve_media(timeline, [Path(tmp)])
+
+        found = out["tracks"][0]["clips"][0]
+        self.assertEqual(found["source_path"], str(media))
+        self.assertEqual(found["original_source_path"], r"X:\edit-machine\take_a.wav")
+        self.assertEqual(out["media"]["relinked"], 1)
+        self.assertEqual(out["media"]["online"], 1)
+        self.assertEqual(out["media"]["offline"], 0)
+
+    def test_ambiguous_file_name_stays_offline_and_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "day_1" / "take.wav"
+            second = root / "day_2" / "take.wav"
+            first.parent.mkdir()
+            second.parent.mkdir()
+            write_mono_wav(first)
+            write_mono_wav(second)
+
+            original = r"X:\edit-machine\take.wav"
+            timeline = one_track_timeline([clip("a", original)])
+            out = resolve_media(timeline, [root])
+
+        found = out["tracks"][0]["clips"][0]
+        self.assertEqual(found["source_path"], original)
+        self.assertEqual(out["media"]["relinked"], 0)
+        self.assertEqual(out["media"]["offline"], 1)
+        self.assertEqual(out["media"]["ambiguous"], 1)
+        self.assertEqual(
+            set(out["media"]["ambiguous_matches"][0]["candidates"]),
+            {str(first), str(second)},
+        )
+
+    def test_keeps_clips_without_a_locator_as_offline_items(self) -> None:
+        timeline = one_track_timeline([
+            clip("real", r"X:\gone\take.wav"),
+            clip("phantom", r"X:\gone\SourceClip.wav", has_locator=False, channels=()),
+        ])
+        out = resolve_media(timeline, [])
+
+        names = [c["name"] for c in out["tracks"][0]["clips"]]
+        self.assertEqual(names, ["real", "phantom"])
+        self.assertEqual(out["media"]["dropped_without_source"], 0)
+        self.assertEqual(out["media"]["offline"], 2)
+        self.assertEqual(
+            [entry["reason"] for entry in out["missing_media"]],
+            ["missing_file", "no_locator"],
+        )
+
+    def test_clip_without_a_locator_is_not_auto_relinked_by_placeholder_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            accidental_match = root / "SourceClip.wav"
+            write_mono_wav(accidental_match)
+
+            placeholder = r"X:\gone\SourceClip.wav"
+            timeline = one_track_timeline([
+                clip("phantom", placeholder, has_locator=False, channels=()),
+            ])
+            out = resolve_media(timeline, [root])
+
+        found = out["tracks"][0]["clips"][0]
+        self.assertEqual(found["source_path"], placeholder)
+        self.assertEqual(out["media"]["relinked"], 0)
+        self.assertEqual(out["media"]["offline"], 1)
+        self.assertEqual(out["missing_media"][0]["reason"], "no_locator")
+
+    def test_a_track_with_only_offline_items_survives(self) -> None:
+        timeline = one_track_timeline([
+            clip("phantom", r"X:\gone\SourceClip.wav", has_locator=False, channels=()),
+        ])
+        out = resolve_media(timeline, [])
+        self.assertEqual(len(out["tracks"]), 1)
+        self.assertEqual(out["tracks"][0]["clips"][0]["name"], "phantom")
+
+    def test_channel_override_rewrites_the_take_channel(self) -> None:
+        timeline = one_track_timeline([clip("vo", r"X:\gone\Kom-1.WAV", channels=(1,), mode=3)])
+        out = resolve_media(timeline, [], {"kom-1.wav": {"Audio 2": 4}})
+
+        found = out["tracks"][0]["clips"][0]
+        self.assertEqual(found["source_channels"], [4])
+        self.assertEqual(found["channel_mode"], reaper_channel_mode([4]))
+        self.assertEqual(out["media"]["channel_overrides"], 1)
+
+    def test_channel_override_only_touches_the_named_track(self) -> None:
+        timeline = one_track_timeline([clip("vo", r"X:\gone\Kom-1.WAV")])
+        out = resolve_media(timeline, [], {"kom-1.wav": {"Audio 7": 4}})
+
+        self.assertEqual(out["tracks"][0]["clips"][0]["source_channels"], [1])
+        self.assertEqual(out["media"]["channel_overrides"], 0)
+
+    def test_load_channel_map_normalises_keys_and_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "map.json"
+            path.write_text(
+                json.dumps({"Kom-1-01T02.WAV": {"Audio 2": "4"}}), encoding="utf-8"
+            )
+            mapping = load_channel_map(path)
+        self.assertEqual(mapping, {"kom-1-01t02.wav": {"Audio 2": 4}})
+        self.assertEqual(load_channel_map(None), {})
+
+
+class MultiCompositionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.media = root / "mono.wav"
+        self.aaf = root / "reels.aaf"
+        self.rpp = root / "reels.rpp"
+        self.report_path = root / "reels.report.json"
+        write_mono_wav(self.media)
+        create_multi_composition_aaf(self.aaf, self.media)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_lists_every_top_level_composition(self) -> None:
+        self.assertEqual(list_compositions(self.aaf), ["Reel A", "Reel B"])
+
+    def test_all_compositions_are_converted_into_folders(self) -> None:
+        report = convert_aaf_to_rpp(self.aaf, self.rpp, self.report_path)
+        text = self.rpp.read_text(encoding="utf-8")
+
+        self.assertEqual(report["compositions"], ["Reel A", "Reel B"])
+        self.assertEqual(report["tracks"], 2)
+        self.assertEqual(report["items"], 3)
+        self.assertIn('NAME "Reel A"', text)
+        self.assertIn('NAME "Reel B"', text)
+        self.assertIn("ISBUS 1 1", text)
+        self.assertIn("ISBUS 2 -1", text)
+
+    def test_selecting_one_composition_leaves_the_other_out(self) -> None:
+        report = convert_aaf_to_rpp(self.aaf, self.rpp, self.report_path, "Reel B")
+        text = self.rpp.read_text(encoding="utf-8")
+
+        self.assertEqual(report["compositions"], ["Reel B"])
+        self.assertEqual(report["tracks"], 1)
+        self.assertIn('NAME "FX 1"', text)
+        self.assertNotIn('NAME "DX 1"', text)
+        # A single composition needs no folder wrapper.
+        self.assertNotIn("ISBUS 1 1", text)
+        skipped = [w for w in report["warnings"] if w["type"] == "compositions_skipped"]
+        self.assertEqual(skipped[0]["skipped"], ["Reel A"])
+
+    def test_transition_becomes_a_crossfade(self) -> None:
+        report = convert_aaf_to_rpp(self.aaf, self.rpp, self.report_path, "Reel A")
+        text = self.rpp.read_text(encoding="utf-8")
+
+        self.assertEqual(report["transitions"], 1)
+        self.assertEqual(report["transitions_as_fades"], 1)
+        # 12000 units at 48 kHz = 0.25 s, on the outgoing and incoming clip.
+        self.assertIn("FADEOUT 1 0.25 0 1 0 0 0", text)
+        self.assertIn("FADEIN 1 0.25 0 1 0 0 0", text)
+
+    def test_mono_combiner_with_a_phantom_slot_stays_mono(self) -> None:
+        report = convert_aaf_to_rpp(self.aaf, self.rpp, self.report_path, "Reel A")
+        text = self.rpp.read_text(encoding="utf-8")
+
+        # Both clips survive, pointing at the real file on channel 1.
+        self.assertEqual(report["items"], 2)
+        self.assertEqual(report["missing_media"], [])
+        self.assertEqual(text.count("CHANMODE 3"), 2)
+        self.assertNotIn("CHANMODE 0", text)
+        self.assertTrue(
+            any(w["type"] == "source_slot_not_found" for w in report["warnings"])
+        )
+
+
+class AafToRppTests(unittest.TestCase):
+    def test_time_conversion_helpers(self) -> None:
+        self.assertEqual(rate_to_float(25), 25.0)
+        self.assertAlmostEqual(rate_to_float("30000/1001"), 29.97002997)
+        self.assertAlmostEqual(units_to_seconds(48000, 48000), 1.0)
+        self.assertAlmostEqual(units_to_seconds(30000, "30000/1001"), 1001.0)
+        self.assertEqual(units_to_seconds(10, 0), 0.0)
+        self.assertEqual(reaper_channel_mode([1]), 3)
+        self.assertEqual(reaper_channel_mode([6]), 8)
+        self.assertEqual(reaper_channel_mode([1, 2]), 67)
+        self.assertEqual(reaper_channel_mode([2, 3]), 68)
+        self.assertEqual(reaper_channel_mode([1, 3]), 0)
+        self.assertEqual(
+            file_url_to_path("file:///D%3a/%d0%a0%d0%be%d1%81%d0%bc%d0%be%d0%bb%d0%be%d0%b4%d0%b5%d0%b6%d1%8c/audio.wav"),
+            r"D:\Росмолодежь\audio.wav",
+        )
+
+    def test_rpp_writer_keeps_missing_media_path_and_unicode(self) -> None:
+        timeline = {
+            "tracks": [
+                {
+                    "name": "DX Юникод",
+                    "clips": [
+                        {
+                            "name": "clip with spaces.wav",
+                            "source_path": r"D:\missing media\clip with spaces.wav",
+                            "position_seconds": 1.25,
+                            "length_seconds": 2.5,
+                            "source_offset_seconds": 0.75,
+                            "channel_mode": 5,
+                        }
+                    ],
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "test.rpp"
+            write_rpp(timeline, out)
+            text = out.read_text(encoding="utf-8")
+        self.assertIn('NAME "DX Юникод"', text)
+        self.assertIn('POSITION 1.25', text)
+        self.assertIn('LENGTH 2.5', text)
+        self.assertIn('SOFFS 0.75', text)
+        self.assertIn("CHANMODE 5", text)
+        self.assertIn(r'FILE "D:\missing media\clip with spaces.wav"', text)
+        self.assertNotIn("PROJECT_SRATE", text)
+
+    def test_convert_synthetic_linked_audio_aaf(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            media = root / "dialogue.wav"
+            aaf = root / "session.aaf"
+            rpp = root / "session.rpp"
+            report_path = root / "session.report.json"
+            write_wav(media)
+            create_linked_audio_aaf(aaf, media)
+
+            report = convert_aaf_to_rpp(aaf, rpp, report_path)
+            rpp_text = rpp.read_text(encoding="utf-8")
+            saved_report = json.loads(report_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(report["tracks"], 1)
+        self.assertEqual(report["items"], 1)
+        self.assertEqual(len(report["unsupported"]), 1)
+        self.assertEqual(report["unsupported"][0]["reason"], "effects_ignored")
+        self.assertEqual(report["unsupported"][0]["source_inputs"], 2)
+        self.assertEqual(saved_report["missing_media"], [])
+        self.assertIn('NAME "DX 1"', rpp_text)
+        self.assertIn("POSITION 1", rpp_text)
+        self.assertIn("LENGTH 1", rpp_text)
+        self.assertIn("SOFFS 0.5", rpp_text)
+        self.assertIn("CHANMODE 67", rpp_text)
+        self.assertIn(str(media), rpp_text)
+
+    def test_nested_source_sequence_uses_component_local_offset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            media = root / "nested.wav"
+            aaf = root / "nested.aaf"
+            rpp = root / "nested.rpp"
+            report_path = root / "nested.report.json"
+            write_mono_wav(media)
+            create_nested_source_sequence_aaf(aaf, media)
+
+            convert_aaf_to_rpp(aaf, rpp, report_path)
+            rpp_text = rpp.read_text(encoding="utf-8")
+
+        self.assertIn("SOFFS 2", rpp_text)
+        self.assertNotIn("SOFFS 4", rpp_text)
+
+
+if __name__ == "__main__":
+    unittest.main()
