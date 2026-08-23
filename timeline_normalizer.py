@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import re
 from fractions import Fraction
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
@@ -120,12 +120,13 @@ def file_url_to_path(value: str) -> str:
     if parsed.scheme.lower() != "file":
         return unquote(value)
 
-    path = url2pathname(parsed.path).replace("/", os.sep)
+    decoded_path = unquote(parsed.path)
     if parsed.netloc and parsed.netloc.lower() != "localhost":
-        path = f"//{parsed.netloc}{path}"
-    if re.match(r"^[\\/][A-Za-z]:[\\/]", path):
-        path = path[1:]
-    return path
+        return str(PureWindowsPath(f"//{parsed.netloc}{decoded_path}"))
+
+    if re.match(r"^/[A-Za-z]:/", decoded_path):
+        return str(PureWindowsPath(decoded_path[1:]))
+    return url2pathname(decoded_path)
 
 
 def first_linked_path_for_mob(

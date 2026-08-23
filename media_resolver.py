@@ -4,13 +4,18 @@ import aifc
 import json
 import os
 import wave
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from timeline_normalizer import Timeline, reaper_channel_mode
 
 
 AUDIO_SUFFIXES = (".wav", ".wave", ".bwf", ".aif", ".aiff", ".aifc", ".flac", ".mp3", ".m4a")
+
+
+def aaf_path_parts(value: Any) -> Any:
+    """Parse locator components using the path syntax stored in the AAF."""
+    return PureWindowsPath(str(value or ""))
 
 
 def index_media_roots(
@@ -234,7 +239,7 @@ def media_expectation_key(clip: Dict[str, Any]) -> Tuple[Any, ...]:
 def mapped_media_path(
     media_map: Dict[str, str], source_path: str
 ) -> Optional[str]:
-    source = Path(source_path)
+    source = aaf_path_parts(source_path)
     name = source.name
     keys = (
         source_path.lower(),
@@ -469,7 +474,7 @@ def resolve_media(
     for track in timeline.get("tracks", []):
         for clip in track.get("clips", []):
             original_path = str(clip.get("source_path") or "")
-            original_source = Path(original_path)
+            original_source = aaf_path_parts(original_path)
             name = original_source.name
             local = None
             matched_by_stem = False

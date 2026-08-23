@@ -621,6 +621,13 @@ def clip(name, path, has_locator=True, channels=(1,), mode=3):
 
 
 class MediaResolutionTests(unittest.TestCase):
+    def test_windows_aaf_path_parts_are_platform_independent(self) -> None:
+        source = media_resolver.aaf_path_parts(r"X:\edit-machine\take.wav")
+
+        self.assertEqual(source.name, "take.wav")
+        self.assertEqual(source.stem, "take")
+        self.assertEqual(source.suffix, ".wav")
+
     def test_reuses_compatibility_check_for_identical_clip_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
