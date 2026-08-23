@@ -1,0 +1,16 @@
+[
+  {
+    "vendor": "premiere",
+    "path": "D:/fixtures/premiere.aaf",
+    "composition": "1",
+    "media_root": "D:/fixtures/premiere_media"
+  },
+  {
+    "vendor": "nuendo",
+    "path": "D:/fixtures/nuendo.aaf"
+  },
+  {
+    "vendor": "resolve",
+    "path": "D:/fixtures/resolve.aaf"
+  }
+]

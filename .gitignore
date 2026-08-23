@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+runtime.ini
+dist/
+*.aaf
+*.aaf2
+*.rpp
+*.report.json
+*.status
+*.log
+tests/fixtures/*
+!tests/fixtures/README.md
+!tests/fixtures/manifest.example.json

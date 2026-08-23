@@ -1,0 +1,41 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check -r requirements.txt
+          choco install innosetup --no-progress -y
+      - name: Test
+        run: python -m unittest discover -s tests -p "test_*.py"
+      - name: Build installers
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          powershell -ExecutionPolicy Bypass -File installer/build_installer.ps1 -Version $version
+          python installer/build_macos_package.py
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" `
+            "dist/AAF-to-RPP-Setup-Windows-x64.exe" `
+            "dist/AAF-to-RPP-Setup-macOS.zip" `
+            --title "AAF to RPP ${{ github.ref_name }}" `
+            --generate-notes
