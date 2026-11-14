@@ -64,9 +64,10 @@ def aaf_to_timeline(
     media_roots: Optional[Iterable[Any]] = None,
     channel_map: Optional[Dict[str, Dict[str, int]]] = None,
     media_map: Optional[Dict[str, str]] = None,
+    infer_stereo_pairs: bool = True,
 ) -> Timeline:
     input_aaf = Path(input_aaf)
-    timeline = normalize_aaf_timeline(input_aaf, composition)
+    timeline = normalize_aaf_timeline(input_aaf, composition, infer_stereo_pairs)
     effective_media_roots = (
         [input_aaf.parent] if media_roots is None else media_roots
     )
@@ -81,6 +82,7 @@ def convert_aaf_to_rpp(
     media_roots: Optional[Iterable[Any]] = None,
     channel_map: Optional[Dict[str, Dict[str, int]]] = None,
     media_map: Optional[Dict[str, str]] = None,
+    infer_stereo_pairs: bool = True,
 ) -> Dict[str, Any]:
     input_aaf = Path(input_aaf)
     if not input_aaf.exists():
@@ -93,7 +95,8 @@ def convert_aaf_to_rpp(
     output_rpp = Path(output_rpp)
     report_path = Path(report_path)
     timeline = aaf_to_timeline(
-        input_aaf, composition, media_roots, channel_map, media_map
+        input_aaf, composition, media_roots, channel_map, media_map,
+        infer_stereo_pairs,
     )
     write_rpp(timeline, output_rpp)
     report = build_report(timeline, output_rpp)

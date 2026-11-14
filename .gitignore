@@ -12,3 +12,4 @@ dist/
 tests/fixtures/*
 !tests/fixtures/README.md
 !tests/fixtures/manifest.example.json
+.codex-advisor-session

@@ -52,6 +52,13 @@ def parse_args(argv):
              '{"take.wav": "D:\\\\delivery\\\\take.wav"}.',
     )
     parser.add_argument(
+        "--no-infer-stereo-pairs",
+        action="store_false",
+        dest="infer_stereo_pairs",
+        help="Leave track pan centred instead of hard-panning split-mono Avid "
+             "pairs whose clips, source names and channel numbers all match.",
+    )
+    parser.add_argument(
         "--status",
         metavar="PATH",
         help="Write machine-readable completion status for the REAPER action.",
@@ -75,6 +82,9 @@ def report_output_lines(report):
         f"items={report['items']}",
         f"transitions={report['transitions_as_fades']}/{report['transitions']}",
         f"track_pans={len(report.get('track_pans', []))}",
+        "inferred_stereo_pairs={}".format(
+            sum(1 for pair in report.get("stereo_pairs", []) if pair.get("applied"))
+        ),
         f"media_online={media.get('online', 0)}",
         f"media_relinked={media.get('relinked', 0)}",
         f"media_explicitly_mapped={media.get('explicitly_mapped', 0)}",
@@ -124,6 +134,7 @@ def run(args):
             args.media_roots,
             load_channel_map(args.channel_map),
             load_media_map(args.media_map),
+            args.infer_stereo_pairs,
         )
     except Exception as exc:
         error_line = f"error={one_line_error(exc)}"

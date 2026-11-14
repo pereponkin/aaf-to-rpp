@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import aaf2
 import media_resolver
+from rpp_writer import source_type_for_path
 from aaf2.ama import get_wave_fmt
 from aaf2.rational import AAFRational
 
@@ -34,6 +35,7 @@ from aaf_to_rpp_lib import (
     write_rpp,
 )
 from timeline_normalizer import (
+    infer_stereo_pair_pans,
     AAFMetadataCache,
     audio_channel_count,
     source_media_metadata,
@@ -374,6 +376,221 @@ def create_mixed_rate_handle_aaf(aaf_path: Path, media_path: Path) -> None:
         comp_slot.segment.components.append(comp_clip)
 
 
+class SourceTypeTests(unittest.TestCase):
+    """REAPER's SOURCE type names its decoder, not the file's container."""
+
+    @staticmethod
+    def write_ogg(path, payload):
+        path.write_bytes(b"OggS" + b"\x00" * 24 + payload + b"\x00" * 32)
+
+    def test_aiff_uses_the_wave_source_type(self) -> None:
+        for name in ("take.aif", "take.aiff", "take.aifc"):
+            self.assertEqual(source_type_for_path(f"D:/media/{name}"), "WAVE")
+
+    def test_ogg_source_type_follows_the_codec_inside(self) -> None:
+        cases = {
+            "opus_in.ogg": (b"\x01\x13OpusHead", "OPUS"),
+            "vorbis_in.ogg": (b"\x01\x1e\x01vorbis", "VORBIS"),
+            "flac_in.oga": (b"\x013\x7fFLAC", "FLAC"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, (payload, expected) in cases.items():
+                path = Path(tmp) / name
+                self.write_ogg(path, payload)
+
+                self.assertEqual(source_type_for_path(str(path)), expected, name)
+
+    def test_unreadable_ogg_falls_back_to_the_extension(self) -> None:
+        self.assertEqual(source_type_for_path("D:/gone/take.ogg"), "VORBIS")
+        self.assertEqual(source_type_for_path("D:/gone/take.oga"), "VORBIS")
+        self.assertEqual(source_type_for_path("D:/gone/take.opus"), "OPUS")
+
+    def test_a_non_ogg_file_named_ogg_falls_back_to_the_extension(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mislabelled.ogg"
+            path.write_bytes(b"RIFF" + b"\x00" * 64)
+
+            self.assertEqual(source_type_for_path(str(path)), "VORBIS")
+
+
+class StereoPairInferenceTests(unittest.TestCase):
+    """Avid keeps default track pan out of the AAF, so split-mono pairs are inferred."""
+
+    @staticmethod
+    def track(name, number, clips, **extra):
+        built = {
+            "name": name,
+            "composition": "Reel",
+            "physical_track_number": number,
+            "clips": [
+                {
+                    "name": clip_name,
+                    "position_seconds": position,
+                    "length_seconds": length,
+                    "source_offset_seconds": 0.0,
+                    "source_channels": [1],
+                    "source_channel_count": 1,
+                }
+                for clip_name, position, length in clips
+            ],
+        }
+        built.update(extra)
+        return built
+
+    def pair_tracks(self):
+        return [
+            self.track("A", 1, [("take_1_AB12.aif", 0.0, 4.0), ("take_3_CD34.aif", 8.0, 2.0)]),
+            self.track("A", 2, [("take_2_EF56.aif", 0.0, 4.0), ("take_4_GH78.aif", 8.0, 2.0)]),
+        ]
+
+    def test_split_mono_pair_is_panned_hard_left_and_right(self) -> None:
+        tracks = self.pair_tracks()
+
+        report = infer_stereo_pair_pans(tracks)
+
+        self.assertEqual([track["pan"] for track in tracks], [-1.0, 1.0])
+        self.assertEqual(
+            [track["pan_source"] for track in tracks],
+            ["inferred_stereo_pair", "inferred_stereo_pair"],
+        )
+        self.assertEqual(len(report), 1)
+        self.assertTrue(report[0]["applied"])
+        self.assertEqual(report[0]["physical_track_numbers"], [1, 2])
+
+    def test_explicit_pan_is_never_overwritten(self) -> None:
+        tracks = self.pair_tracks()
+        tracks[0]["pan"] = 0.25
+        tracks[0]["aaf_pan"] = 0.625
+
+        report = infer_stereo_pair_pans(tracks)
+
+        self.assertEqual(tracks[0]["pan"], 0.25)
+        self.assertNotIn("pan", tracks[1])
+        self.assertEqual(tracks[0]["pan_source"], "explicit_pan")
+        self.assertEqual(report[0]["reason"], "explicit_pan_present")
+
+    def test_differing_clip_geometry_leaves_pan_centred(self) -> None:
+        tracks = self.pair_tracks()
+        tracks[1]["clips"][0]["position_seconds"] = 0.5
+
+        report = infer_stereo_pair_pans(tracks)
+
+        self.assertNotIn("pan", tracks[0])
+        self.assertNotIn("pan", tracks[1])
+        self.assertEqual(report[0]["reason"], "clip_geometry_mismatch")
+        self.assertEqual(tracks[0]["pan_source"], "centered_no_match")
+
+    def test_unrelated_source_names_leave_pan_centred(self) -> None:
+        tracks = self.pair_tracks()
+        tracks[1]["clips"][0]["name"] = "another_2_EF56.aif"
+
+        report = infer_stereo_pair_pans(tracks)
+
+        self.assertNotIn("pan", tracks[0])
+        self.assertEqual(report[0]["reason"], "source_names_do_not_match")
+
+    def test_non_consecutive_channel_numbers_leave_pan_centred(self) -> None:
+        tracks = self.pair_tracks()
+        tracks[1]["clips"][0]["name"] = "take_4_EF56.aif"
+
+        report = infer_stereo_pair_pans(tracks)
+
+        self.assertNotIn("pan", tracks[0])
+        self.assertEqual(report[0]["reason"], "source_channels_not_consecutive")
+
+    def test_stereo_sources_leave_pan_centred(self) -> None:
+        tracks = self.pair_tracks()
+        for clip in tracks[1]["clips"]:
+            clip["source_channel_count"] = 2
+            clip["source_channels"] = [1, 2]
+
+        report = infer_stereo_pair_pans(tracks)
+
+        self.assertNotIn("pan", tracks[0])
+        self.assertEqual(report[0]["reason"], "sources_not_mono")
+
+    def test_a_third_matching_track_blocks_the_whole_group(self) -> None:
+        """Six mono tracks of one 5.1 stem share geometry; guessing L/R would be wrong."""
+        tracks = self.pair_tracks()
+        tracks.append(
+            self.track("A", 3, [("take_5_IJ90.aif", 0.0, 4.0), ("take_7_KL12.aif", 8.0, 2.0)])
+        )
+
+        report = infer_stereo_pair_pans(tracks)
+
+        self.assertTrue(all("pan" not in track for track in tracks))
+        self.assertEqual(report[0]["reason"], "ambiguous_multichannel")
+        self.assertEqual(tracks[0]["pan_source"], "ambiguous_multichannel")
+
+    def test_an_unpaired_track_is_left_alone(self) -> None:
+        tracks = [self.pair_tracks()[0]]
+
+        report = infer_stereo_pair_pans(tracks)
+
+        self.assertEqual(report, [])
+        self.assertNotIn("pan", tracks[0])
+        self.assertEqual(tracks[0]["pan_source"], "centered_no_match")
+
+    def test_paired_clips_are_grouped_for_linked_editing(self) -> None:
+        tracks = self.pair_tracks()
+
+        report = infer_stereo_pair_pans(tracks)
+
+        left_groups = [clip["item_group"] for clip in tracks[0]["clips"]]
+        right_groups = [clip["item_group"] for clip in tracks[1]["clips"]]
+        self.assertEqual(left_groups, right_groups)
+        self.assertEqual(len(set(left_groups)), len(left_groups))
+        self.assertEqual(report[0]["item_groups"], left_groups)
+
+    def test_rejected_pairs_are_not_grouped(self) -> None:
+        tracks = self.pair_tracks()
+        tracks[1]["clips"][0]["position_seconds"] = 0.5
+
+        infer_stereo_pair_pans(tracks)
+
+        for track in tracks:
+            for clip in track["clips"]:
+                self.assertNotIn("item_group", clip)
+
+    def test_group_numbers_are_unique_across_pairs(self) -> None:
+        tracks = self.pair_tracks() + [
+            self.track("A", 3, [("other_1_MN11.aif", 0.0, 1.0)]),
+            self.track("A", 4, [("other_2_OP22.aif", 0.0, 1.0)]),
+        ]
+
+        infer_stereo_pair_pans(tracks)
+
+        groups = [clip["item_group"] for track in tracks for clip in track["clips"]]
+        self.assertEqual(len(set(groups)), 3)
+
+    def test_group_is_written_into_the_rpp_item(self) -> None:
+        tracks = self.pair_tracks()
+        infer_stereo_pair_pans(tracks)
+        timeline = {
+            "input_aaf": "memory.aaf",
+            "composition": "Reel",
+            "compositions": ["Reel"],
+            "tracks": tracks,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rpp = Path(tmp) / "grouped.rpp"
+            write_rpp(timeline, rpp)
+            text = rpp.read_text(encoding="utf-8")
+
+        self.assertIn("      SEL 0\n      GROUP 1\n      IGUID ", text)
+        self.assertEqual(text.count("\n      GROUP "), 4)
+
+    def test_pairs_are_scoped_to_their_composition(self) -> None:
+        tracks = self.pair_tracks()
+        tracks[1]["composition"] = "Other reel"
+
+        report = infer_stereo_pair_pans(tracks)
+
+        self.assertEqual(report, [])
+        self.assertTrue(all("pan" not in track for track in tracks))
+
+
 class TrackOperationTests(unittest.TestCase):
     def test_constant_track_pan_is_written_to_the_rpp(self) -> None:
         cases = ((0, -1), (0.5, 0), (1, 1))
@@ -402,8 +619,10 @@ class TrackOperationTests(unittest.TestCase):
                 [{
                     "composition": "Reel",
                     "track": "Audio 1_L",
+                    "physical_track_number": None,
                     "aaf_pan": float(aaf_pan),
                     "reaper_pan": reaper_pan,
+                    "pan_source": "explicit_pan",
                 }],
             )
 

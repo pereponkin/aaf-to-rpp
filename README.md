@@ -113,6 +113,37 @@ A constant `Pan value` in a top-level `Mono Audio Pan`, `Audio Pan`, or
 Varying pan automation, an invalid value, or conflicting nested pan operations
 are not approximated. They remain in `unsupported` with a reason.
 
+### Inferred stereo pairs
+
+Media Composer keeps the default track pan outside the sequence, so an export
+that sounds panned in Avid can carry no pan data at all. When no explicit pan
+operation applies, adjacent tracks are hard-panned as a split-mono pair only if
+every one of these holds:
+
+- both tracks carry no explicit pan;
+- their `PhysicalTrackNumber` values are a consecutive odd/even pair, scoped to
+  one composition - `SlotID` is deliberately not used, as Avid's slot numbering
+  would reverse the sides;
+- clip count, position, length, and source offset match clip by clip;
+- source names match once the trailing `_<channel>_<token>.<ext>` is stripped,
+  and the channel numbers are an odd number and its successor;
+- every source is mono;
+- no third track shares that geometry, which would mean a multichannel group
+  rather than a pair.
+
+The odd track is panned `-1`, the even one `+1`. Every candidate pair is listed
+in `stereo_pairs` in the report with `applied` and, when rejected, a `reason`;
+each entry in `track_pans` carries `pan_source`, which is `explicit_pan`,
+`inferred_stereo_pair`, `centered_no_match`, or `ambiguous_multichannel`.
+
+Each pair of matching clips also becomes one REAPER item group, so moving or
+trimming the left item carries the right one with it. Group numbers are listed
+per pair as `item_groups` in the report. Clips on the same tracks that are not
+part of a recovered pair stay ungrouped.
+
+Pass `--no-infer-stereo-pairs` to leave pan centred and items ungrouped, and to
+report only pan that the AAF states explicitly.
+
 ## Transitions
 
 Only `Audio Dissolve`, `Mono Audio Dissolve`, and `Stereo Audio Dissolve` are

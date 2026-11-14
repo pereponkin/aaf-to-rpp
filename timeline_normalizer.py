@@ -1048,6 +1048,140 @@ def extract_sequence_components(
         previous_clip = clip
 
 
+STEREO_PAIR_NAME = re.compile(
+    r"^(?P<base>.+)_(?P<channel>\d+)_(?P<token>[0-9A-Za-z]*)\.(?P<ext>[^.]+)$"
+)
+
+
+def stereo_pair_name_parts(name: Any) -> Optional[Tuple[str, int, str]]:
+    """Split an Avid split-mono export name into base, channel number and suffix."""
+    match = STEREO_PAIR_NAME.match(str(name or ""))
+    if match is None:
+        return None
+    return match.group("base"), int(match.group("channel")), match.group("ext").lower()
+
+
+def track_clip_geometry(track: Dict[str, Any]) -> Tuple[Tuple[float, float, float], ...]:
+    return tuple(
+        (
+            round(float(clip.get("position_seconds") or 0.0), 6),
+            round(float(clip.get("length_seconds") or 0.0), 6),
+            round(float(clip.get("source_offset_seconds") or 0.0), 6),
+        )
+        for clip in track.get("clips", [])
+    )
+
+
+def track_sources_are_mono(track: Dict[str, Any]) -> bool:
+    for clip in track.get("clips", []):
+        if clip.get("source_less"):
+            return False
+        if clip.get("source_channel_count") != 1:
+            return False
+        if len(clip.get("source_channels") or []) != 1:
+            return False
+    return True
+
+
+def stereo_pair_rejection(
+    left: Dict[str, Any],
+    right: Dict[str, Any],
+    geometries: List[Tuple[Tuple[float, float, float], ...]],
+    left_index: int,
+    right_index: int,
+) -> Optional[str]:
+    """Return why the two tracks are not a split-mono stereo pair, or None."""
+    if "pan" in left or "pan" in right:
+        return "explicit_pan_present"
+    geometry = geometries[left_index]
+    if not geometry:
+        return "no_clips"
+    if geometry != geometries[right_index]:
+        return "clip_geometry_mismatch"
+    partners = [
+        index
+        for index, other in enumerate(geometries)
+        if other == geometry and index not in (left_index, right_index)
+    ]
+    if partners:
+        return "ambiguous_multichannel"
+    if not (track_sources_are_mono(left) and track_sources_are_mono(right)):
+        return "sources_not_mono"
+    for left_clip, right_clip in zip(left["clips"], right["clips"]):
+        left_parts = stereo_pair_name_parts(left_clip.get("name"))
+        right_parts = stereo_pair_name_parts(right_clip.get("name"))
+        if left_parts is None or right_parts is None:
+            return "source_names_not_split_mono"
+        if left_parts[0] != right_parts[0] or left_parts[2] != right_parts[2]:
+            return "source_names_do_not_match"
+        if left_parts[1] % 2 != 1 or right_parts[1] != left_parts[1] + 1:
+            return "source_channels_not_consecutive"
+    return None
+
+
+def infer_stereo_pair_pans(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Pan split-mono Avid pairs hard left and right when the AAF carries no pan.
+
+    Avid keeps the default track pan outside the sequence, so an export that
+    sounds panned in Media Composer arrives with no pan data at all. Adjacent
+    A1/A2-style tracks built from the same stereo source are recovered here.
+    """
+    for track in tracks:
+        track["pan_source"] = "explicit_pan" if "pan" in track else "centered_no_match"
+
+    geometries = [track_clip_geometry(track) for track in tracks]
+    by_slot: Dict[Tuple[Any, int], List[int]] = {}
+    for index, track in enumerate(tracks):
+        number = track.get("physical_track_number")
+        if isinstance(number, int) and number > 0:
+            by_slot.setdefault((track.get("composition"), number), []).append(index)
+
+    report: List[Dict[str, Any]] = []
+    next_group = 1
+    for (composition, number) in sorted(by_slot, key=lambda key: (str(key[0]), key[1])):
+        if number % 2 != 1:
+            continue
+        left_indexes = by_slot.get((composition, number), [])
+        right_indexes = by_slot.get((composition, number + 1), [])
+        if len(left_indexes) != 1 or len(right_indexes) != 1:
+            continue
+        left_index, right_index = left_indexes[0], right_indexes[0]
+        left, right = tracks[left_index], tracks[right_index]
+        entry = {
+            "composition": composition,
+            "left_track": left.get("name"),
+            "right_track": right.get("name"),
+            "physical_track_numbers": [number, number + 1],
+        }
+        rejection = stereo_pair_rejection(
+            left, right, geometries, left_index, right_index
+        )
+        if rejection is not None:
+            entry["applied"] = False
+            entry["reason"] = rejection
+            if rejection == "ambiguous_multichannel":
+                for track in (left, right):
+                    track["pan_source"] = "ambiguous_multichannel"
+            report.append(entry)
+            continue
+        left["pan"] = -1.0
+        right["pan"] = 1.0
+        for track in (left, right):
+            track["pan_source"] = "inferred_stereo_pair"
+        group_ids = []
+        for left_clip, right_clip in zip(left["clips"], right["clips"]):
+            left_clip["item_group"] = next_group
+            right_clip["item_group"] = next_group
+            group_ids.append(next_group)
+            next_group += 1
+        entry["applied"] = True
+        entry["clips"] = len(left["clips"])
+        entry["reaper_pans"] = [-1.0, 1.0]
+        entry["item_groups"] = group_ids
+        report.append(entry)
+    return report
+
+
 def extract_composition_tracks(
     composition: Any,
     name: str,
@@ -1091,6 +1225,7 @@ def extract_composition_tracks(
             "name": sanitize_name(getattr(slot, "name", ""), f"AAF Track {slot_index}"),
             "composition": name,
             "slot_id": getattr(slot, "slot_id", slot_index),
+            "physical_track_number": physical_track_number(slot) or None,
             "edit_rate": str(edit_rate),
             "clips": [],
         }
@@ -1163,6 +1298,7 @@ def extract_composition_tracks(
 def normalize_aaf_timeline(
     input_aaf: Path,
     composition: Any = AUTO_COMPOSITION,
+    infer_stereo_pairs: bool = True,
 ) -> Timeline:
     input_aaf = Path(input_aaf)
     warnings: List[Dict[str, Any]] = []
@@ -1203,6 +1339,8 @@ def normalize_aaf_timeline(
                 )
             )
 
+    stereo_pairs = infer_stereo_pair_pans(tracks) if infer_stereo_pairs else []
+
     timeline = {
         "version": 5,
         "input_aaf": str(input_aaf),
@@ -1210,6 +1348,7 @@ def normalize_aaf_timeline(
         "compositions": [name for name, _ in selected],
         "available_compositions": available,
         "tracks": tracks,
+        "stereo_pairs": stereo_pairs,
         "warnings": warnings,
         "unsupported": unsupported,
         "missing_media": missing_media,

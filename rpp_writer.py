@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
-from typing import Any, Iterable, List, Tuple
+from typing import Any, Iterable, List, Optional, Tuple
 
 from aaf_reader import sanitize_name
 from timeline_normalizer import Timeline
@@ -39,20 +39,42 @@ def rpp_quote(value: Any) -> str:
     return f'"{text}"'
 
 
+OGG_CODEC_SOURCE_TYPES = (
+    (b"OpusHead", "OPUS"),
+    (b"vorbis", "VORBIS"),
+    (b"FLAC", "FLAC"),
+)
+
+
+def ogg_source_type(path: str) -> Optional[str]:
+    """Name the decoder behind an Ogg file, which is what REAPER's type means.
+
+    Ogg carries Opus, Vorbis or FLAC under the same extensions, and REAPER
+    refuses to load a stream whose declared source type names another decoder.
+    """
+    try:
+        with open(path, "rb") as stream:
+            head = stream.read(128)
+    except OSError:
+        return None
+    if head[:4] != b"OggS":
+        return None
+    for signature, source_type in OGG_CODEC_SOURCE_TYPES:
+        if signature in head:
+            return source_type
+    return None
+
+
 def source_type_for_path(path: str) -> str:
     ext = Path(path).suffix.lower()
-    if ext in (".wav", ".wave", ".bwf"):
+    if ext in (".wav", ".wave", ".bwf", ".aif", ".aiff", ".aifc"):
         return "WAVE"
-    if ext in (".aif", ".aiff", ".aifc"):
-        return "AIFF"
     if ext == ".flac":
         return "FLAC"
     if ext == ".mp3":
         return "MP3"
-    if ext in (".ogg", ".oga"):
-        return "VORBIS"
-    if ext == ".opus":
-        return "OPUS"
+    if ext in (".ogg", ".oga", ".opus"):
+        return ogg_source_type(path) or ("OPUS" if ext == ".opus" else "VORBIS")
     if ext in (".mxf", ".mov", ".mp4", ".m4a", ".avi"):
         return "VIDEO"
     return "WAVE"
@@ -166,6 +188,10 @@ def write_rpp(timeline: Timeline, output_rpp: Path) -> None:
                     f"      FADEOUT 1 {fade_out} 0 1 0 0 0",
                     "      MUTE 0 0",
                     "      SEL 0",
+                ])
+                if clip.get("item_group"):
+                    lines.append(f"      GROUP {int(clip['item_group'])}")
+                lines.extend([
                     f"      IGUID {new_rpp_guid()}",
                     f"      IID {item_index}",
                     f"      NAME {rpp_quote(item_name)}",
@@ -212,12 +238,15 @@ def build_report(timeline: Timeline, output_rpp: Path) -> Dict[str, Any]:
             {
                 "composition": track.get("composition"),
                 "track": track.get("name"),
+                "physical_track_number": track.get("physical_track_number"),
                 "aaf_pan": track.get("aaf_pan"),
                 "reaper_pan": track.get("pan"),
+                "pan_source": track.get("pan_source", "explicit_pan"),
             }
             for track in tracks
             if "pan" in track
         ],
+        "stereo_pairs": timeline.get("stereo_pairs", []),
         "media": timeline.get("media", {}),
         "warnings": timeline.get("warnings", []),
         "unsupported": timeline.get("unsupported", []),
