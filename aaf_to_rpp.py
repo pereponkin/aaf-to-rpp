@@ -135,11 +135,18 @@ def run(args):
             load_channel_map(args.channel_map),
             load_media_map(args.media_map),
             args.infer_stereo_pairs,
+            write_empty_rpp=False,
         )
     except Exception as exc:
         error_line = f"error={one_line_error(exc)}"
         print(error_line)
         traceback.print_exc()
+        write_status(args.status, "error", [error_line])
+        return 1
+
+    if not report["items"]:
+        error_line = f"error=No audio items were converted. See report: {report['report']}"
+        print(error_line)
         write_status(args.status, "error", [error_line])
         return 1
 

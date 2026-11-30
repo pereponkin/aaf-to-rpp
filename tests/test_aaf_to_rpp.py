@@ -52,7 +52,12 @@ def write_wav(path: Path, seconds: float = 1) -> None:
 
 
 def create_linked_audio_aaf(
-    aaf_path: Path, media_path: Path, gain_name: str = "Mono Audio Gain"
+    aaf_path: Path,
+    media_path: Path,
+    gain_name: str = "Mono Audio Gain",
+    *,
+    gain_auid: str = "22222222-2222-2222-2222-222222222222",
+    timeline_kind: str = "sound",
 ) -> None:
     with aaf2.open(str(aaf_path), "w") as f:
         source_mob = f.create.SourceMob("Dialogue Source")
@@ -90,7 +95,7 @@ def create_linked_audio_aaf(
         comp = f.create.CompositionMob("Mix Prep")
         comp.usage = "Usage_TopLevel"
         f.content.mobs.append(comp)
-        comp_slot = comp.create_sound_slot(edit_rate=48000)
+        comp_slot = comp.create_empty_sequence_slot(edit_rate=48000, media_kind=timeline_kind)
         comp_slot.name = "DX 1"
         filler = f.create.Filler(media_kind="sound")
         filler.length = 48000
@@ -123,7 +128,7 @@ def create_linked_audio_aaf(
         combiner.segments.append(second_comp_clip)
 
         gain_def = f.create.OperationDef(
-            "22222222-2222-2222-2222-222222222222",
+            gain_auid,
             gain_name,
         )
         gain_def.media_kind = "sound"
@@ -133,7 +138,7 @@ def create_linked_audio_aaf(
         gain = f.create.OperationGroup(
             gain_def,
             length=48000,
-            media_kind="sound",
+            media_kind=timeline_kind,
         )
         gain.segments.append(combiner)
         comp_slot.segment.components.append(gain)
@@ -380,8 +385,20 @@ class SourceTypeTests(unittest.TestCase):
     """REAPER's SOURCE type names its decoder, not the file's container."""
 
     @staticmethod
-    def write_ogg(path, payload):
-        path.write_bytes(b"OggS" + b"\x00" * 24 + payload + b"\x00" * 32)
+    def write_ogg(path, packet, trailing=b""):
+        """Write a real first Ogg page: 27-byte header, segment table, packet."""
+        header = (
+            b"OggS"
+            + b"\x00"  # stream structure version
+            + b"\x02"  # header type: first page of the stream
+            + b"\x00" * 8  # granule position
+            + b"\x01\x00\x00\x00"  # bitstream serial number
+            + b"\x00" * 4  # page sequence number
+            + b"\x00" * 4  # checksum
+            + bytes([1])  # one segment on this page
+            + bytes([len(packet)])  # that segment's length
+        )
+        path.write_bytes(header + packet + trailing)
 
     def test_aiff_uses_the_wave_source_type(self) -> None:
         for name in ("take.aif", "take.aiff", "take.aifc"):
@@ -389,16 +406,35 @@ class SourceTypeTests(unittest.TestCase):
 
     def test_ogg_source_type_follows_the_codec_inside(self) -> None:
         cases = {
-            "opus_in.ogg": (b"\x01\x13OpusHead", "OPUS"),
-            "vorbis_in.ogg": (b"\x01\x1e\x01vorbis", "VORBIS"),
-            "flac_in.oga": (b"\x013\x7fFLAC", "FLAC"),
+            "opus_in.ogg": (b"OpusHead" + b"\x00" * 11, "OPUS"),
+            "vorbis_in.ogg": (b"\x01vorbis" + b"\x00" * 23, "VORBIS"),
+            "flac_in.oga": (b"\x7fFLAC" + b"\x00" * 46, "FLAC"),
         }
         with tempfile.TemporaryDirectory() as tmp:
-            for name, (payload, expected) in cases.items():
+            for name, (packet, expected) in cases.items():
                 path = Path(tmp) / name
-                self.write_ogg(path, payload)
+                self.write_ogg(path, packet)
 
                 self.assertEqual(source_type_for_path(str(path)), expected, name)
+
+    def test_a_codec_named_in_a_comment_does_not_win(self) -> None:
+        """Only the identification packet names the decoder, never a comment."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "vorbis_with_opus_comment.ogg"
+            self.write_ogg(
+                path,
+                b"\x01vorbis" + b"\x00" * 23,
+                trailing=b"OggS" + b"\x00" * 22 + b"\x03vorbisOpusHead encoder",
+            )
+
+            self.assertEqual(source_type_for_path(str(path)), "VORBIS")
+
+    def test_a_truncated_ogg_page_falls_back_to_the_extension(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cut.opus"
+            path.write_bytes(b"OggS" + b"\x00" * 10)
+
+            self.assertEqual(source_type_for_path(str(path)), "OPUS")
 
     def test_unreadable_ogg_falls_back_to_the_extension(self) -> None:
         self.assertEqual(source_type_for_path("D:/gone/take.ogg"), "VORBIS")
@@ -521,6 +557,54 @@ class StereoPairInferenceTests(unittest.TestCase):
         self.assertTrue(all("pan" not in track for track in tracks))
         self.assertEqual(report[0]["reason"], "ambiguous_multichannel")
         self.assertEqual(tracks[0]["pan_source"], "ambiguous_multichannel")
+
+    def test_track_pan_automation_is_never_overridden(self) -> None:
+        """Automation leaves no single pan value, which is not the same as no pan."""
+        tracks = self.pair_tracks()
+        tracks[0]["pan_operation_unapplied"] = True
+
+        report = infer_stereo_pair_pans(tracks)
+
+        self.assertTrue(all("pan" not in track for track in tracks))
+        self.assertEqual(report[0]["reason"], "unapplied_track_pan_present")
+        self.assertEqual(tracks[0]["pan_source"], "unapplied_track_pan")
+        self.assertEqual(tracks[1]["pan_source"], "centered_no_match")
+
+    def test_another_composition_does_not_block_a_pair(self) -> None:
+        """--composition all must not change what one composition yields."""
+        alone = infer_stereo_pair_pans(self.pair_tracks())
+
+        tracks = self.pair_tracks()
+        for track in tracks:
+            track["composition_index"] = 0
+        tracks.append(
+            self.track(
+                "B",
+                1,
+                [("other_1_MN34.aif", 0.0, 4.0), ("other_3_OP56.aif", 8.0, 2.0)],
+                composition="Other reel",
+                composition_index=1,
+            )
+        )
+
+        report = infer_stereo_pair_pans(tracks)
+
+        self.assertEqual([track["pan"] for track in tracks[:2]], [-1.0, 1.0])
+        self.assertTrue(alone[0]["applied"])
+        self.assertTrue(report[0]["applied"])
+        self.assertNotIn("pan", tracks[2])
+
+    def test_same_named_compositions_never_pair_across(self) -> None:
+        """Two compositions may share a name; their tracks are still separate."""
+        tracks = [
+            self.track("A1", 1, [("take_1_AB12.aif", 0.0, 4.0)], composition_index=0),
+            self.track("A2", 2, [("take_2_CD34.aif", 0.0, 4.0)], composition_index=1),
+        ]
+
+        report = infer_stereo_pair_pans(tracks)
+
+        self.assertEqual(report, [])
+        self.assertTrue(all("pan" not in track for track in tracks))
 
     def test_an_unpaired_track_is_left_alone(self) -> None:
         tracks = [self.pair_tracks()[0]]
@@ -1257,6 +1341,142 @@ class MultiCompositionTests(unittest.TestCase):
 
 
 class AafToRppTests(unittest.TestCase):
+    def test_timecode_and_recording_identity_survive_conversion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            media = root / "source.wav"
+            aaf = root / "timecode.aaf"
+            rpp = root / "timecode.rpp"
+            write_wav(media, seconds=10)
+            create_linked_audio_aaf(aaf, media)
+            with aaf2.open(str(aaf), "rw") as f:
+                comp, = list(f.content.toplevel())
+                slot = comp.create_empty_sequence_slot(edit_rate=24, media_kind="Timecode")
+                tc = f.create.Timecode(fps=24, length=48)
+                tc.start = 86400
+                slot.segment.components.append(tc)
+
+            report = convert_aaf_to_rpp(aaf, rpp, root / "timecode.report.json")
+            text = rpp.read_text(encoding="utf-8")
+
+        self.assertIn("  SMPTESYNC 0 24 ", text)
+        self.assertIn("  PROJOFFS 3600 0 0\n", text)
+        self.assertIn("      POSITION 1\n", text)
+        self.assertEqual(report["timecodes"][0]["start_frame"], 86400)
+        self.assertEqual(report["timecodes"][0]["length_units"], 48)
+        self.assertEqual(report["project_timecode"]["offset_seconds"], 3600)
+        self.assertEqual({source["mob_name"] for source in report["source_recordings"]}, {"Dialogue Clip"})
+
+    def test_item_colors_follow_linked_recordings_across_tracks(self) -> None:
+        clip = {"position_seconds": 1, "length_seconds": 1, "source_path": "audio/one.wav"}
+        timeline = {"tracks": [
+            {"name": "A1", "clips": [clip, dict(clip, source_path="audio/two.wav")]},
+            {"name": "A2", "clips": [clip, dict(clip, source_path="", source_less=True)]},
+        ]}
+        with tempfile.TemporaryDirectory() as tmp:
+            rpp = Path(tmp) / "colors.rpp"
+            write_rpp(timeline, rpp)
+            text = rpp.read_text(encoding="utf-8")
+
+        colors = [int(line.split()[1]) for line in text.splitlines() if line.startswith("      COLOR ")]
+        self.assertEqual(len(colors), 3)
+        self.assertEqual(colors[0], colors[2])
+        self.assertNotEqual(colors[0], colors[1])
+        self.assertTrue(all(color & 0x1000000 for color in colors))
+
+    def test_linear_mono_gain_is_written_as_a_take_volume_envelope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            media = root / "source.wav"
+            aaf = root / "gain.aaf"
+            rpp = root / "gain.rpp"
+            write_mono_wav(media, seconds=10)
+            with aaf2.open(str(aaf), "w") as f:
+                master_mob, master_slot = add_mono_source(f, "Take", media)
+                gain = f.create.OperationDef("9d2ea894-0968-11d3-8a38-0050040ef7d2", "")
+                gain.media_kind = "LegacySound"
+                gain.number_inputs = 1
+                f.dictionary.register_def(gain)
+                amplitude = f.create.ParameterDef(
+                    "e4962321-2267-11d3-8a4c-0050040ef7d2", "", typedef="Rational",
+                )
+                f.dictionary.register_def(amplitude)
+                gain.parameters.append(amplitude)
+                linear = f.create.InterpolationDef("5b6c85a4-0ede-11d3-80a9-006008143e6f", "")
+                f.dictionary.register_def(linear)
+                curve = f.create.VaryingValue(amplitude, linear)
+                curve.add_keyframe(0, 1)
+                curve.add_keyframe(AAFRational("1/4"), AAFRational("1/8"))
+                curve.add_keyframe(1, 1)
+                comp = f.create.CompositionMob("Edit")
+                comp.usage = "Usage_TopLevel"
+                f.content.mobs.append(comp)
+                slot = comp.create_empty_sequence_slot(edit_rate=48000, media_kind="LegacySound")
+                source = f.create.SourceClip(media_kind="LegacySound")
+                source.mob, source.slot = master_mob, master_slot
+                source.start = 48000
+                source.length = 96000
+                effect = f.create.OperationGroup(gain, length=96000, media_kind="LegacySound")
+                effect.segments.append(source)
+                effect.parameters.append(curve)
+                slot.segment.components.append(effect)
+
+            report = convert_aaf_to_rpp(aaf, rpp, root / "gain.report.json")
+            text = rpp.read_text(encoding="utf-8")
+
+        self.assertEqual(report["items"], 1)
+        self.assertEqual(report["unsupported"], [])
+        self.assertIn("      <VOLENV\n", text)
+        self.assertIn("        PT 0 1 0\n", text)
+        self.assertIn("        PT 0.5 0.125 0\n", text)
+        self.assertIn("        PT 2 1 0\n", text)
+
+    def test_legacy_audio_and_unnamed_standard_gain_keep_the_clip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            media = root / "source.wav"
+            aaf = root / "legacy.aaf"
+            rpp = root / "legacy.rpp"
+            write_wav(media, seconds=10)
+            create_linked_audio_aaf(
+                aaf, media, "", gain_auid="9d2ea894-0968-11d3-8a38-0050040ef7d2",
+                timeline_kind="LegacySound",
+            )
+
+            report = convert_aaf_to_rpp(aaf, rpp, root / "legacy.report.json")
+            text = rpp.read_text(encoding="utf-8")
+
+        self.assertEqual((report["tracks"], report["items"], report["media"]["online"]), (1, 1, 1))
+        self.assertIn("POSITION 1", text)
+        self.assertIn("SOFFS 0.5", text)
+        self.assertEqual(report["unsupported"][0]["reason"], "effects_ignored")
+        self.assertIn("Mono Audio Gain", report["unsupported"][0]["operations"])
+
+    def test_cli_reports_empty_conversion_without_overwriting_rpp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            media = root / "source.wav"
+            aaf = root / "timewarp.aaf"
+            rpp = root / "existing.rpp"
+            report_path = root / "timewarp.report.json"
+            status = root / "timewarp.status"
+            write_wav(media)
+            create_linked_audio_aaf(aaf, media, "Audio Timewarp")
+            rpp.write_text("existing project", encoding="utf-8")
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = cli_main([
+                    "--input", str(aaf), "--output", str(rpp), "--report", str(report_path),
+                    "--status", str(status),
+                ])
+
+            self.assertEqual(result, 1)
+            self.assertIn("state=error\n", status.read_text(encoding="utf-8"))
+            self.assertEqual(rpp.read_text(encoding="utf-8"), "existing project")
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["items"], 0)
+            self.assertEqual(report["unsupported"][0]["unsupported_operations"], ["Audio Timewarp"])
+
     def test_cli_empty_argv_does_not_fall_back_to_process_arguments(self) -> None:
         original_argv = sys.argv
         sys.argv = ["aaf_to_rpp.py", "--input", "unexpected.aaf"]

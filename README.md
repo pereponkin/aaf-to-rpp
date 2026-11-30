@@ -39,6 +39,11 @@ then gets its own REAPER track folder and starts at 0:00.
 This prevents unrelated edits from playing simultaneously merely because the
 caller omitted an option.
 
+The report keeps the selected AAF's composition timecode segments. A single
+non-drop segment at timeline zero with a matching integer edit rate sets the
+REAPER project offset and frame rate. Other timecode layouts are retained in
+the report with a warning.
+
 ## Media
 
 AAF locators hold the paths of the machine the edit was cut on, which never
@@ -76,6 +81,10 @@ and the report for later manual source replacement. No invented
 `_AAF_OFFLINE_MEDIA` path is written. Named linked media that is merely absent
 still keeps its original locator in the RPP for manual replacement or REAPER's
 normal relink flow.
+
+Linked items are colored by media path using a repeating palette. The report's
+`source_recordings` entries retain the AAF source mob names, IDs, slot IDs,
+and locator paths used during conversion.
 
 ## Channels
 
@@ -293,7 +302,9 @@ a synthetic file cannot silently stand in for Premiere, Nuendo, or Resolve.
   preserved as source-less diagnostic items instead.
 - For a supported dissolve, `Sequence.positions()` subtracts the transition's
   length, so the clips overlap by exactly the crossfade duration.
-- Embedded media extraction, FX, automation, video, and
+- A single `Mono Audio Gain` operation with linear amplitude automation is
+  imported as a take volume envelope.
+- Embedded media extraction, other FX and automation, video, and
   import-into-current-project are intentionally out of scope.
 
 ## Credits and licenses

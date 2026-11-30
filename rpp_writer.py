@@ -2,10 +2,16 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
-from typing import Any, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from aaf_reader import sanitize_name
 from timeline_normalizer import Timeline
+
+
+SOURCE_PALETTE = (
+    (84, 155, 223), (232, 149, 74), (84, 177, 128), (183, 122, 206),
+    (219, 103, 114), (97, 182, 188), (200, 177, 76), (162, 149, 215),
+)
 
 
 def format_rpp_number(value: Any) -> str:
@@ -41,9 +47,12 @@ def rpp_quote(value: Any) -> str:
 
 OGG_CODEC_SOURCE_TYPES = (
     (b"OpusHead", "OPUS"),
-    (b"vorbis", "VORBIS"),
-    (b"FLAC", "FLAC"),
+    (b"\x01vorbis", "VORBIS"),
+    (b"\x7fFLAC", "FLAC"),
 )
+
+OGG_PAGE_HEADER_SIZE = 27
+OGG_PAGE_SEGMENT_COUNT_OFFSET = 26
 
 
 def ogg_source_type(path: str) -> Optional[str]:
@@ -51,16 +60,21 @@ def ogg_source_type(path: str) -> Optional[str]:
 
     Ogg carries Opus, Vorbis or FLAC under the same extensions, and REAPER
     refuses to load a stream whose declared source type names another decoder.
+    The codec is read from the identification packet that opens the first page,
+    not searched for in the bytes around it: a vendor string or a comment may
+    name another codec, and a substring match would believe it.
     """
     try:
         with open(path, "rb") as stream:
-            head = stream.read(128)
+            head = stream.read(512)
     except OSError:
         return None
-    if head[:4] != b"OggS":
+    if head[:4] != b"OggS" or len(head) < OGG_PAGE_HEADER_SIZE:
         return None
+    segment_count = head[OGG_PAGE_SEGMENT_COUNT_OFFSET]
+    packet = head[OGG_PAGE_HEADER_SIZE + segment_count:]
     for signature, source_type in OGG_CODEC_SOURCE_TYPES:
-        if signature in head:
+        if packet.startswith(signature):
             return source_type
     return None
 
@@ -148,8 +162,16 @@ def write_rpp(timeline: Timeline, output_rpp: Path) -> None:
         "  <RECORD_CFG",
         "  >",
     ]
+    timecode = timeline.get("project_timecode")
+    if timecode:
+        offset = format_rpp_number(timecode["offset_seconds"])
+        lines.extend([
+            f"  PROJOFFS {offset} 0 0",
+            f"  SMPTESYNC 0 {timecode['fps']} 100 40 1000 300 0 0 1 0 0",
+        ])
 
     item_index = 1
+    source_colors: Dict[str, int] = {}
     groups = group_tracks_by_composition(sorted_tracks(timeline))
     # More than one composition means unrelated timelines in one project, so
     # each gets its own folder. Every composition starts at 0:00 - offsetting
@@ -189,6 +211,13 @@ def write_rpp(timeline: Timeline, output_rpp: Path) -> None:
                     "      MUTE 0 0",
                     "      SEL 0",
                 ])
+                if source_path and not clip.get("source_less"):
+                    color_key = str(Path(source_path))
+                    if color_key not in source_colors:
+                        red, green, blue = SOURCE_PALETTE[len(source_colors) % len(SOURCE_PALETTE)]
+                        # Match the win64 RPP header's native color order.
+                        source_colors[color_key] = 0x1000000 | red | (green << 8) | (blue << 16)
+                    lines.append(f"      COLOR {source_colors[color_key]}")
                 if clip.get("item_group"):
                     lines.append(f"      GROUP {int(clip['item_group'])}")
                 lines.extend([
@@ -207,6 +236,20 @@ def write_rpp(timeline: Timeline, output_rpp: Path) -> None:
                         f"        FILE {rpp_quote(source_path)}",
                         "      >",
                     ])
+                gain_envelope = clip.get("gain_envelope")
+                if gain_envelope:
+                    # With no VOLTYPE field, REAPER reads point values as linear amplitude.
+                    lines.extend([
+                        "      <VOLENV",
+                        "        ACT 1 -1",
+                        "        VIS 1 1 1",
+                        "        LANEHEIGHT 0 0",
+                        "        ARM 0",
+                        "        DEFSHAPE 0 -1 -1",
+                    ])
+                    for time, gain in gain_envelope:
+                        lines.append(f"        PT {format_rpp_number(time)} {format_rpp_number(gain)} 0")
+                    lines.append("      >")
                 lines.append("    >")
                 item_index += 1
 
@@ -222,12 +265,21 @@ def build_report(timeline: Timeline, output_rpp: Path) -> Dict[str, Any]:
     transitions = timeline.get("transitions", [])
     composition_count = len(timeline.get("compositions", []))
     folder_track_count = composition_count if composition_count > 1 else 0
+    source_recordings = {}
+    for track in tracks:
+        for clip in track.get("clips", []):
+            for source in clip.get("source_references", []):
+                key = (source["mob_id"], source["slot_id"], source["aaf_locator"])
+                source_recordings.setdefault(key, source)
     return {
         "input_aaf": timeline.get("input_aaf"),
         "output_rpp": str(output_rpp),
         "composition": timeline.get("composition"),
         "compositions": timeline.get("compositions", []),
         "available_compositions": timeline.get("available_compositions", []),
+        "timecodes": timeline.get("timecodes", []),
+        "project_timecode": timeline.get("project_timecode"),
+        "source_recordings": list(source_recordings.values()),
         "tracks": len(tracks),
         "rpp_tracks": len(tracks) + folder_track_count,
         "items": item_count,

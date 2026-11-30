@@ -83,6 +83,8 @@ def convert_aaf_to_rpp(
     channel_map: Optional[Dict[str, Dict[str, int]]] = None,
     media_map: Optional[Dict[str, str]] = None,
     infer_stereo_pairs: bool = True,
+    *,
+    write_empty_rpp: bool = True,
 ) -> Dict[str, Any]:
     input_aaf = Path(input_aaf)
     if not input_aaf.exists():
@@ -98,8 +100,9 @@ def convert_aaf_to_rpp(
         input_aaf, composition, media_roots, channel_map, media_map,
         infer_stereo_pairs,
     )
-    write_rpp(timeline, output_rpp)
     report = build_report(timeline, output_rpp)
+    if report["items"] or write_empty_rpp:
+        write_rpp(timeline, output_rpp)
     report_path.write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )

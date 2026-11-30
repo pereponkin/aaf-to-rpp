@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import re
 from fractions import Fraction
@@ -22,6 +23,7 @@ from aaf_reader import (
 
 Timeline = Dict[str, Any]
 CacheKey = Tuple[str, str]
+AUDIO_MEDIA_KINDS = {"audio", "sound", "legacysound"}
 
 
 class AAFMetadataCache:
@@ -152,7 +154,7 @@ def audio_descriptor_for_slot(descriptor: Any, slot: Any) -> Any:
     if descriptor is None:
         return None
     media_kind = str(getattr(slot, "media_kind", "")).lower()
-    if media_kind not in ("sound", "audio"):
+    if media_kind not in AUDIO_MEDIA_KINDS:
         return descriptor
 
     children = get_property_value(descriptor, "FileDescriptors", []) or []
@@ -254,7 +256,7 @@ def audio_slots_of(
         slots = [
             candidate
             for candidate in mob.slots
-            if str(getattr(candidate, "media_kind", "")).lower() in ("sound", "audio")
+            if str(getattr(candidate, "media_kind", "")).lower() in AUDIO_MEDIA_KINDS
         ]
     except KeyError:
         slots = []
@@ -342,11 +344,18 @@ def resolve_source_clip(
     current_name = sanitize_name(getattr(clip, "name", ""), "AAF clip")
     source_channel = None
     source_channel_count = None
+    source_reference = None
     visited = set()
     unresolved_reference = None
 
     while isinstance(current, components.SourceClip):
         mob = current.mob
+        if current is clip and mob is not None:
+            source_reference = {
+                "mob_id": str(mob.mob_id),
+                "mob_name": getattr(mob, "name", None),
+                "slot_id": current.slot_id,
+            }
         slot = source_clip_slot(current)
         if mob is not None and slot is None:
             warnings.append({
@@ -412,6 +421,7 @@ def resolve_source_clip(
                     "source_duration_candidates"
                 ],
                 "source_descriptor_class": metadata["source_descriptor_class"],
+                "source_reference": source_reference,
                 "has_locator": True,
                 "source_less": False,
             }
@@ -451,6 +461,7 @@ def resolve_source_clip(
         "source_duration_seconds": None,
         "source_duration_candidates": [],
         "source_descriptor_class": None,
+        "source_reference": source_reference,
         "has_locator": False,
         "source_less": True,
         "unresolved_reference": unresolved_reference,
@@ -603,6 +614,11 @@ def append_clip(
         "length_seconds": length_seconds,
         "source_offset_seconds": resolved["source_offset_seconds"],
         "source_mob": resolved["source_mob"],
+        "source_references": [
+            {**entry["source_reference"], "aaf_locator": entry["source_path"]}
+            for entry in resolved_inputs
+            if entry.get("source_reference") is not None
+        ],
         "source_channels": source_channels,
         "source_channel_count": resolved.get("source_channel_count"),
         "source_sample_rate": resolved.get("source_sample_rate"),
@@ -622,6 +638,18 @@ def append_clip(
     return clip
 
 
+MONO_AUDIO_GAIN_AUID = "9d2ea894-0968-11d3-8a38-0050040ef7d2"
+AMPLITUDE_PARAMETER_AUID = "e4962321-2267-11d3-8a4c-0050040ef7d2"
+LINEAR_INTERPOLATION_AUID = "5b6c85a4-0ede-11d3-80a9-006008143e6f"
+
+
+def audio_operation_name(operation: Any) -> str:
+    name = sanitize_name(getattr(operation, "name", ""), "")
+    if not name and str(getattr(operation, "auid", "")).lower() == MONO_AUDIO_GAIN_AUID:
+        return "Mono Audio Gain"
+    return name or "Unknown operation"
+
+
 def operation_group_details(segment: Any) -> Tuple[List[Any], List[str]]:
     if isinstance(segment, components.SourceClip):
         return [segment], []
@@ -630,7 +658,7 @@ def operation_group_details(segment: Any) -> Tuple[List[Any], List[str]]:
 
     source_clips: List[Any] = []
     operation = getattr(segment, "operation", None)
-    names = [sanitize_name(getattr(operation, "name", ""), "Unknown operation")]
+    names = [audio_operation_name(operation)]
     for child in segment.segments:
         child_clips, child_names = operation_group_details(child)
         source_clips.extend(child_clips)
@@ -849,13 +877,40 @@ def source_clip_slot_id(clip: Any) -> Any:
     return getattr(source_clip_slot(clip), "slot_id", None)
 
 
+def linear_mono_gain_points(
+    group: Any, length_seconds: float
+) -> List[Tuple[float, float]]:
+    """Convert normalized AAF times to take-relative seconds and keep linear gain."""
+    operation = group.operation
+    if str(getattr(operation, "auid", "")).lower() != MONO_AUDIO_GAIN_AUID or length_seconds <= 0:
+        return []
+
+    try:
+        parameters = list(group.parameters)
+        if len(parameters) != 1:
+            return []
+        parameter = parameters[0]
+        if str(getattr(parameter.parameterdef, "auid", "")).lower() != AMPLITUDE_PARAMETER_AUID:
+            return []
+        interpolation = getattr(parameter, "interpolationdef", None)
+        if str(getattr(interpolation, "auid", "")).lower() != LINEAR_INTERPOLATION_AUID:
+            return []
+        points = [(float(point.time), float(point.value)) for point in parameter.pointlist]
+    except (AttributeError, TypeError, ValueError, OverflowError, ZeroDivisionError, KeyError):
+        return []
+
+    if any(not 0 <= time <= 1 or not math.isfinite(gain) or gain < 0 for time, gain in points):
+        return []
+    return [(time * length_seconds, gain) for time, gain in points]
+
+
 def unwrap_operation_group(
     track: Dict[str, Any],
     component: Any,
     position_units: Any,
     edit_rate: Any,
     unsupported: List[Dict[str, Any]],
-) -> Optional[List[Any]]:
+) -> Optional[Tuple[List[Any], List[Tuple[float, float]]]]:
     source_clips, operation_names = operation_group_details(component)
     ranges = {source_clip_range_identity(clip) for clip in source_clips}
     slot_ids = [source_clip_slot_id(clip) for clip in source_clips]
@@ -888,9 +943,13 @@ def unwrap_operation_group(
     if len(set(slot_ids)) != len(slot_ids):
         report_entry["duplicate_source_slots"] = True
 
-    report_entry["reason"] = "effects_ignored"
-    unsupported.append(report_entry)
-    return source_clips
+    gain_points = []
+    if len(operation_names) == 1 and len(source_clips) == 1:
+        gain_points = linear_mono_gain_points(component, report_entry["length_seconds"])
+    if not gain_points:
+        report_entry["reason"] = "effects_ignored"
+        unsupported.append(report_entry)
+    return source_clips, gain_points
 
 
 def unwrap_track_operation(
@@ -914,7 +973,7 @@ def unwrap_track_operation(
     ignored_operations: List[Dict[str, str]] = []
     while isinstance(segment, components.OperationGroup) and max_depth > 0:
         operation = getattr(segment, "operation", None)
-        operation_name = sanitize_name(getattr(operation, "name", ""), "Unknown operation")
+        operation_name = audio_operation_name(operation)
         operations.append(operation_name)
         if not operation_is_transparent(operation_name):
             return None, operations, None, ignored_operations, "unsupported_operation"
@@ -1012,14 +1071,15 @@ def extract_sequence_components(
                 cache=cache,
             )
         elif isinstance(component, components.OperationGroup):
-            source_clips = unwrap_operation_group(
+            operation = unwrap_operation_group(
                 track,
                 component,
                 position_units,
                 edit_rate,
                 unsupported,
             )
-            if source_clips is not None:
+            if operation is not None:
+                source_clips, gain_points = operation
                 clip = append_clip(
                     track,
                     source_clips[0],
@@ -1031,6 +1091,8 @@ def extract_sequence_components(
                     source_components=source_clips,
                     cache=cache,
                 )
+                if clip is not None and gain_points:
+                    clip["gain_envelope"] = gain_points
         else:
             unsupported.append({
                 "track": track["name"],
@@ -1059,6 +1121,18 @@ def stereo_pair_name_parts(name: Any) -> Optional[Tuple[str, int, str]]:
     if match is None:
         return None
     return match.group("base"), int(match.group("channel")), match.group("ext").lower()
+
+
+def composition_identity(track: Dict[str, Any]) -> Any:
+    """Identify the composition a track came from, never by name alone.
+
+    Two compositions in one AAF may carry the same name, so the index assigned
+    while reading them is what keeps their tracks apart.
+    """
+    index = track.get("composition_index")
+    if index is not None:
+        return ("index", index)
+    return ("name", track.get("composition"))
 
 
 def track_clip_geometry(track: Dict[str, Any]) -> Tuple[Tuple[float, float, float], ...]:
@@ -1093,6 +1167,8 @@ def stereo_pair_rejection(
     """Return why the two tracks are not a split-mono stereo pair, or None."""
     if "pan" in left or "pan" in right:
         return "explicit_pan_present"
+    if left.get("pan_operation_unapplied") or right.get("pan_operation_unapplied"):
+        return "unapplied_track_pan_present"
     geometry = geometries[left_index]
     if not geometry:
         return "no_clips"
@@ -1125,61 +1201,134 @@ def infer_stereo_pair_pans(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     Avid keeps the default track pan outside the sequence, so an export that
     sounds panned in Media Composer arrives with no pan data at all. Adjacent
     A1/A2-style tracks built from the same stereo source are recovered here.
+
+    Each composition is matched on its own. Converting several at once must not
+    change what any one of them yields, so a track never pairs with, or blocks,
+    a track from another composition - not even when two compositions share a
+    name.
     """
     for track in tracks:
-        track["pan_source"] = "explicit_pan" if "pan" in track else "centered_no_match"
+        if "pan" in track:
+            track["pan_source"] = "explicit_pan"
+        elif track.get("pan_operation_unapplied"):
+            track["pan_source"] = "unapplied_track_pan"
+        else:
+            track["pan_source"] = "centered_no_match"
 
-    geometries = [track_clip_geometry(track) for track in tracks]
-    by_slot: Dict[Tuple[Any, int], List[int]] = {}
-    for index, track in enumerate(tracks):
-        number = track.get("physical_track_number")
-        if isinstance(number, int) and number > 0:
-            by_slot.setdefault((track.get("composition"), number), []).append(index)
+    groups: Dict[Any, List[Dict[str, Any]]] = {}
+    for track in tracks:
+        groups.setdefault(composition_identity(track), []).append(track)
 
     report: List[Dict[str, Any]] = []
     next_group = 1
-    for (composition, number) in sorted(by_slot, key=lambda key: (str(key[0]), key[1])):
-        if number % 2 != 1:
-            continue
-        left_indexes = by_slot.get((composition, number), [])
-        right_indexes = by_slot.get((composition, number + 1), [])
-        if len(left_indexes) != 1 or len(right_indexes) != 1:
-            continue
-        left_index, right_index = left_indexes[0], right_indexes[0]
-        left, right = tracks[left_index], tracks[right_index]
-        entry = {
-            "composition": composition,
-            "left_track": left.get("name"),
-            "right_track": right.get("name"),
-            "physical_track_numbers": [number, number + 1],
-        }
-        rejection = stereo_pair_rejection(
-            left, right, geometries, left_index, right_index
-        )
-        if rejection is not None:
-            entry["applied"] = False
-            entry["reason"] = rejection
-            if rejection == "ambiguous_multichannel":
-                for track in (left, right):
-                    track["pan_source"] = "ambiguous_multichannel"
+    for composition_tracks in groups.values():
+        geometries = [track_clip_geometry(track) for track in composition_tracks]
+        by_slot: Dict[int, List[int]] = {}
+        for index, track in enumerate(composition_tracks):
+            number = track.get("physical_track_number")
+            if isinstance(number, int) and number > 0:
+                by_slot.setdefault(number, []).append(index)
+
+        for number in sorted(by_slot):
+            if number % 2 != 1:
+                continue
+            left_indexes = by_slot.get(number, [])
+            right_indexes = by_slot.get(number + 1, [])
+            if len(left_indexes) != 1 or len(right_indexes) != 1:
+                continue
+            left_index, right_index = left_indexes[0], right_indexes[0]
+            left, right = composition_tracks[left_index], composition_tracks[right_index]
+            entry = {
+                "composition": left.get("composition"),
+                "left_track": left.get("name"),
+                "right_track": right.get("name"),
+                "physical_track_numbers": [number, number + 1],
+            }
+            rejection = stereo_pair_rejection(
+                left, right, geometries, left_index, right_index
+            )
+            if rejection is not None:
+                entry["applied"] = False
+                entry["reason"] = rejection
+                if rejection == "ambiguous_multichannel":
+                    for track in (left, right):
+                        track["pan_source"] = "ambiguous_multichannel"
+                report.append(entry)
+                continue
+            left["pan"] = -1.0
+            right["pan"] = 1.0
+            for track in (left, right):
+                track["pan_source"] = "inferred_stereo_pair"
+            group_ids = []
+            for left_clip, right_clip in zip(left["clips"], right["clips"]):
+                left_clip["item_group"] = next_group
+                right_clip["item_group"] = next_group
+                group_ids.append(next_group)
+                next_group += 1
+            entry["applied"] = True
+            entry["clips"] = len(left["clips"])
+            entry["reaper_pans"] = [-1.0, 1.0]
+            entry["item_groups"] = group_ids
             report.append(entry)
-            continue
-        left["pan"] = -1.0
-        right["pan"] = 1.0
-        for track in (left, right):
-            track["pan_source"] = "inferred_stereo_pair"
-        group_ids = []
-        for left_clip, right_clip in zip(left["clips"], right["clips"]):
-            left_clip["item_group"] = next_group
-            right_clip["item_group"] = next_group
-            group_ids.append(next_group)
-            next_group += 1
-        entry["applied"] = True
-        entry["clips"] = len(left["clips"])
-        entry["reaper_pans"] = [-1.0, 1.0]
-        entry["item_groups"] = group_ids
-        report.append(entry)
     return report
+
+
+TRACK_PAN_UNAPPLIED_REASONS = frozenset({
+    "missing_or_ambiguous_track_pan_parameter",
+    "varying_track_pan",
+    "invalid_track_pan_value",
+    "track_pan_out_of_range",
+    "conflicting_nested_track_pan",
+})
+
+
+def track_pan_operation_was_dropped(ignored_operations: List[Dict[str, str]]) -> bool:
+    """Say whether a track pan existed in the AAF but produced no pan value.
+
+    Automation, an out-of-range value or conflicting nested pans all leave the
+    track without a pan, which must not be read as "this track has no pan".
+    """
+    return any(
+        entry.get("reason") in TRACK_PAN_UNAPPLIED_REASONS
+        for entry in ignored_operations
+    )
+
+
+def timecode_segments(slot: Any, composition: str, composition_index: int) -> List[Dict[str, Any]]:
+    segment = slot.segment
+    positioned = segment.positions() if isinstance(segment, components.Sequence) else [(0, 0, segment)]
+    return [
+        {
+            "composition": composition,
+            "composition_index": composition_index,
+            "slot_id": slot.slot_id,
+            "slot_name": slot.name,
+            "edit_rate": str(slot.edit_rate),
+            "origin_units": slot.origin,
+            "position_units": position,
+            "length_units": part.length,
+            "start_frame": part.start,
+            "fps": part.fps,
+            "drop_frame": part.drop,
+        }
+        for _, position, part in positioned
+        if isinstance(part, components.Timecode)
+    ]
+
+
+def project_timecode(
+    timecodes: List[Dict[str, Any]], composition_count: int
+) -> Optional[Dict[str, Any]]:
+    if composition_count != 1 or len(timecodes) != 1:
+        return None
+    timecode = timecodes[0]
+    fps = timecode["fps"]
+    if (
+        fps <= 0 or timecode["drop_frame"] or timecode["origin_units"] != 0
+        or timecode["position_units"] != 0 or rate_to_float(timecode["edit_rate"]) != fps
+    ):
+        return None
+    return {"fps": fps, "offset_seconds": timecode["start_frame"] / fps}
 
 
 def extract_composition_tracks(
@@ -1190,12 +1339,19 @@ def extract_composition_tracks(
     missing_media: List[Dict[str, Any]],
     transitions: List[Dict[str, Any]],
     cache: AAFMetadataCache,
+    composition_index: int,
+    timecodes: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
     tracks: List[Dict[str, Any]] = []
 
     for slot_index, slot in enumerate(composition.slots, 1):
         media_kind = sanitize_name(getattr(slot, "media_kind", ""), "").lower()
-        if media_kind and media_kind not in ("sound", "audio"):
+        if media_kind == "timecode" and isinstance(slot, mobslots.TimelineMobSlot):
+            spans = timecode_segments(slot, name, composition_index)
+            if spans:
+                timecodes.extend(spans)
+                continue
+        if media_kind and media_kind not in AUDIO_MEDIA_KINDS:
             unsupported.append({
                 "composition": name,
                 "track": sanitize_name(getattr(slot, "name", ""), f"Slot {slot_index}"),
@@ -1224,6 +1380,7 @@ def extract_composition_tracks(
         track = {
             "name": sanitize_name(getattr(slot, "name", ""), f"AAF Track {slot_index}"),
             "composition": name,
+            "composition_index": composition_index,
             "slot_id": getattr(slot, "slot_id", slot_index),
             "physical_track_number": physical_track_number(slot) or None,
             "edit_rate": str(edit_rate),
@@ -1247,6 +1404,8 @@ def extract_composition_tracks(
                     "aaf_pan": pan["aaf_pan"],
                     "reaper_pan": pan["reaper_pan"],
                 }
+            if track_pan_operation_was_dropped(ignored_operations):
+                track["pan_operation_unapplied"] = True
             if inner is None:
                 report_entry["reason"] = reason
                 report_entry["ignored_operations"] = ignored_operations
@@ -1305,6 +1464,7 @@ def normalize_aaf_timeline(
     unsupported: List[Dict[str, Any]] = []
     missing_media: List[Dict[str, Any]] = []
     transitions: List[Dict[str, Any]] = []
+    timecodes: List[Dict[str, Any]] = []
     tracks: List[Dict[str, Any]] = []
     cache = AAFMetadataCache()
 
@@ -1326,7 +1486,7 @@ def normalize_aaf_timeline(
                 "skipped": skipped,
             })
 
-        for name, mob in selected:
+        for composition_index, (name, mob) in enumerate(selected):
             tracks.extend(
                 extract_composition_tracks(
                     mob,
@@ -1336,10 +1496,15 @@ def normalize_aaf_timeline(
                     missing_media,
                     transitions,
                     cache,
+                    composition_index=composition_index,
+                    timecodes=timecodes,
                 )
             )
 
     stereo_pairs = infer_stereo_pair_pans(tracks) if infer_stereo_pairs else []
+    rpp_timecode = project_timecode(timecodes, len(selected))
+    if timecodes and rpp_timecode is None:
+        warnings.append({"type": "project_timecode_report_only"})
 
     timeline = {
         "version": 5,
@@ -1348,6 +1513,8 @@ def normalize_aaf_timeline(
         "compositions": [name for name, _ in selected],
         "available_compositions": available,
         "tracks": tracks,
+        "timecodes": timecodes,
+        "project_timecode": rpp_timecode,
         "stereo_pairs": stereo_pairs,
         "warnings": warnings,
         "unsupported": unsupported,
