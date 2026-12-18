@@ -1,0 +1,32 @@
+name: Install v0.7.0 release assets
+on:
+  push:
+    branches: [codex/installer-smoke-v0.7.0]
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Fetch published installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v0.7.0 --pattern "${{ runner.os == 'Windows' && 'AAF-to-RPP-Setup-Windows-x64.exe' || 'AAF-to-RPP-Setup-macOS.zip' }}" --dir dist
+      - name: Install, convert a linked AAF, reinstall and uninstall
+        env:
+          PYTHONUTF8: '1'
+          PYTHONUNBUFFERED: '1'
+        run: python tests/check_release_install.py
