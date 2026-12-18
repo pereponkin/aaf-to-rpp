@@ -82,9 +82,12 @@ and the report for later manual source replacement. No invented
 still keeps its original locator in the RPP for manual replacement or REAPER's
 normal relink flow.
 
-Linked items are colored by media path using a repeating palette. The report's
-`source_recordings` entries retain the AAF source mob names, IDs, slot IDs,
-and locator paths used during conversion.
+Items use the AAF source clip's 16-bit `_COLOR_R`, `_COLOR_G` and `_COLOR_B`
+tags from `ComponentAttributeList`. If no complete RGB value is available or
+combined channels specify conflicting colors, REAPER uses its default item color.
+
+The report's `source_recordings` entries retain the AAF source mob names, IDs,
+slot IDs, and locator paths used during conversion.
 
 ## Channels
 
@@ -145,13 +148,15 @@ in `stereo_pairs` in the report with `applied` and, when rejected, a `reason`;
 each entry in `track_pans` carries `pan_source`, which is `explicit_pan`,
 `inferred_stereo_pair`, `centered_no_match`, or `ambiguous_multichannel`.
 
-Each pair of matching clips also becomes one REAPER item group, so moving or
-trimming the left item carries the right one with it. Group numbers are listed
-per pair as `item_groups` in the report. Clips on the same tracks that are not
-part of a recovered pair stay ungrouped.
+Each recovered pair gets its own REAPER track group. Both tracks lead and
+follow **Volume**, **Mute**, **Solo** and **Media/Razor Edit**, so either
+side can control the pair. Pan remains independent. The report lists the group
+number as `track_group` and keeps `item_groups` empty.
+After 128 pairs in one RPP, any further pairs keep their pan settings and
+remain independent. The report marks them with `grouping_skipped`.
 
-Pass `--no-infer-stereo-pairs` to leave pan centred and items ungrouped, and to
-report only pan that the AAF states explicitly.
+Pass `--no-infer-stereo-pairs` to disable both automatic panning and grouping.
+Explicit AAF pan settings still apply.
 
 ## Transitions
 

@@ -468,6 +468,25 @@ def resolve_source_clip(
     }
 
 
+def aaf_clip_color(component: Any) -> Optional[Tuple[int, int, int]]:
+    """Read the 16-bit RGB tags on this edit, independent of its media path."""
+    tags = get_property_value(component, "ComponentAttributeList")
+    if not tags:
+        return None
+    names = ("_COLOR_R", "_COLOR_G", "_COLOR_B")
+    channels = {}
+    for tag in tags:
+        name = get_property_value(tag, "Name")
+        if name in names:
+            value = get_property_value(tag, "Value")
+            if type(value) is not int or not 0 <= value <= 65535:
+                return None
+            channels[name] = round(value / 257)
+    if len(channels) != 3:
+        return None
+    return channels["_COLOR_R"], channels["_COLOR_G"], channels["_COLOR_B"]
+
+
 def append_clip(
     track: Dict[str, Any],
     component: Any,
@@ -634,6 +653,10 @@ def append_clip(
         "fade_in_seconds": 0.0,
         "fade_out_seconds": 0.0,
     }
+    colors = {aaf_clip_color(source) for source in components_to_resolve}
+    colors.discard(None)
+    if len(colors) == 1:
+        clip["color_rgb"] = colors.pop()
     track["clips"].append(clip)
     return clip
 
@@ -1110,6 +1133,7 @@ def extract_sequence_components(
         previous_clip = clip
 
 
+REAPER_TRACK_GROUP_LIMIT = 128
 STEREO_PAIR_NAME = re.compile(
     r"^(?P<base>.+)_(?P<channel>\d+)_(?P<token>[0-9A-Za-z]*)\.(?P<ext>[^.]+)$"
 )
@@ -1133,6 +1157,14 @@ def composition_identity(track: Dict[str, Any]) -> Any:
     if index is not None:
         return ("index", index)
     return ("name", track.get("composition"))
+
+
+def group_tracks_by_composition(tracks: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+    """Keep nonempty compositions in their original order, including duplicate names."""
+    groups: Dict[Any, List[Dict[str, Any]]] = {}
+    for track in tracks:
+        groups.setdefault(composition_identity(track), []).append(track)
+    return list(groups.values())
 
 
 def track_clip_geometry(track: Dict[str, Any]) -> Tuple[Tuple[float, float, float], ...]:
@@ -1196,7 +1228,7 @@ def stereo_pair_rejection(
 
 
 def infer_stereo_pair_pans(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Pan split-mono Avid pairs hard left and right when the AAF carries no pan.
+    """Pan and group split-mono Avid pairs when the AAF carries no pan.
 
     Avid keeps the default track pan outside the sequence, so an export that
     sounds panned in Media Composer arrives with no pan data at all. Adjacent
@@ -1215,13 +1247,9 @@ def infer_stereo_pair_pans(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]
         else:
             track["pan_source"] = "centered_no_match"
 
-    groups: Dict[Any, List[Dict[str, Any]]] = {}
-    for track in tracks:
-        groups.setdefault(composition_identity(track), []).append(track)
-
     report: List[Dict[str, Any]] = []
-    next_group = 1
-    for composition_tracks in groups.values():
+    next_track_group = 1
+    for composition_tracks in group_tracks_by_composition(tracks):
         geometries = [track_clip_geometry(track) for track in composition_tracks]
         by_slot: Dict[int, List[int]] = {}
         for index, track in enumerate(composition_tracks):
@@ -1259,16 +1287,16 @@ def infer_stereo_pair_pans(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]
             right["pan"] = 1.0
             for track in (left, right):
                 track["pan_source"] = "inferred_stereo_pair"
-            group_ids = []
-            for left_clip, right_clip in zip(left["clips"], right["clips"]):
-                left_clip["item_group"] = next_group
-                right_clip["item_group"] = next_group
-                group_ids.append(next_group)
-                next_group += 1
             entry["applied"] = True
             entry["clips"] = len(left["clips"])
             entry["reaper_pans"] = [-1.0, 1.0]
-            entry["item_groups"] = group_ids
+            entry["item_groups"] = []
+            if next_track_group <= REAPER_TRACK_GROUP_LIMIT:
+                left["track_group"] = right["track_group"] = next_track_group
+                entry["track_group"] = next_track_group
+                next_track_group += 1
+            else:
+                entry["grouping_skipped"] = "track_group_limit"
             report.append(entry)
     return report
 
@@ -1506,7 +1534,7 @@ def normalize_aaf_timeline(
     if timecodes and rpp_timecode is None:
         warnings.append({"type": "project_timecode_report_only"})
 
-    timeline = {
+    return {
         "version": 5,
         "input_aaf": str(input_aaf),
         "composition": ", ".join(name for name, _ in selected),
@@ -1521,4 +1549,3 @@ def normalize_aaf_timeline(
         "missing_media": missing_media,
         "transitions": transitions,
     }
-    return timeline

@@ -2,16 +2,10 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from aaf_reader import sanitize_name
-from timeline_normalizer import Timeline
-
-
-SOURCE_PALETTE = (
-    (84, 155, 223), (232, 149, 74), (84, 177, 128), (183, 122, 206),
-    (219, 103, 114), (97, 182, 188), (200, 177, 76), (162, 149, 215),
-)
+from timeline_normalizer import Timeline, group_tracks_by_composition
 
 
 def format_rpp_number(value: Any) -> str:
@@ -20,23 +14,15 @@ def format_rpp_number(value: Any) -> str:
     return text if text else "0"
 
 
-def unique_path(path: Path) -> Path:
-    if not path.exists():
-        return path
-    stem = path.stem
-    suffix = path.suffix
-    for index in range(1, 1000):
-        candidate = path.with_name(f"{stem}_{index:03d}{suffix}")
-        if not candidate.exists():
-            return candidate
-    raise RuntimeError(f"Could not create a unique output path for {path}")
-
-
 def default_output_paths(input_aaf: Path) -> Tuple[Path, Path]:
-    base = input_aaf.with_name(f"{input_aaf.stem}_from_aaf")
-    output_rpp = unique_path(base.with_suffix(".rpp"))
-    report_path = output_rpp.with_suffix(".report.json")
-    return output_rpp, report_path
+    """Choose one unused basename for both outputs, preserving dots in the AAF name."""
+    for index in range(1000):
+        suffix = f"_{index:03d}" if index else ""
+        rpp = input_aaf.with_name(f"{input_aaf.stem}_from_aaf{suffix}.rpp")
+        report = rpp.with_suffix(".report.json")
+        if not rpp.exists() and not report.exists():
+            return rpp, report
+    raise RuntimeError(f"Could not create a unique output path for {input_aaf}")
 
 
 def rpp_quote(value: Any) -> str:
@@ -98,18 +84,16 @@ def new_rpp_guid() -> str:
     return "{" + str(uuid.uuid4()).upper() + "}"
 
 
-def sorted_tracks(timeline: Timeline) -> Iterable[Dict[str, Any]]:
-    return timeline.get("tracks", [])
-
-
-def group_tracks_by_composition(tracks: Iterable[Dict[str, Any]]) -> List[Tuple[Any, List[Dict[str, Any]]]]:
-    groups: List[Tuple[Any, List[Dict[str, Any]]]] = []
-    for track in tracks:
-        name = track.get("composition")
-        if not groups or groups[-1][0] != name:
-            groups.append((name, []))
-        groups[-1][1].append(track)
-    return groups
+def stereo_group_line(group: int) -> str:
+    # REAPER stores 128 groups in four banks of 32 bits.
+    banks = ("GROUP_FLAGS", "GROUP_FLAGS_HIGH", "GROUP_FLAGS2", "GROUP_FLAGS2_HIGH")
+    bank, bit = divmod(group - 1, 32)
+    mask = str(1 << bit)
+    # One-based Lead/Follow fields for Volume, Mute, Solo and Media/Razor Edit.
+    flags = ["0"] * 25
+    for field in (1, 2, 5, 6, 7, 8, 24, 25):
+        flags[field - 1] = mask
+    return f"    {banks[bank]} " + " ".join(flags)
 
 
 def track_header_lines(name: Any, isbus: str, pan: Any = 0.0) -> List[str]:
@@ -142,6 +126,64 @@ def track_header_lines(name: Any, isbus: str, pan: Any = 0.0) -> List[str]:
     ]
 
 
+def item_lines(clip: Dict[str, Any], item_index: int) -> List[str]:
+    source_path = str(clip.get("source_path") or "")
+    item_name = sanitize_name(clip.get("name"), Path(source_path).name or "AAF clip")
+    fade_in = format_rpp_number(clip.get("fade_in_seconds"))
+    fade_out = format_rpp_number(clip.get("fade_out_seconds"))
+    lines = [
+        "    <ITEM",
+        f"      POSITION {format_rpp_number(clip.get('position_seconds'))}",
+        "      SNAPOFFS 0",
+        f"      LENGTH {format_rpp_number(clip.get('length_seconds'))}",
+        "      LOOP 1",
+        "      ALLTAKES 0",
+        f"      FADEIN 1 {fade_in} 0 1 0 0 0",
+        f"      FADEOUT 1 {fade_out} 0 1 0 0 0",
+        "      MUTE 0 0",
+        "      SEL 0",
+    ]
+    if clip.get("color_rgb") is not None:
+        red, green, blue = clip["color_rgb"]
+        # Match the win64 RPP header's native color order.
+        color = 0x1000000 | red | (green << 8) | (blue << 16)
+        lines.append(f"      COLOR {color}")
+    if clip.get("item_group"):
+        lines.append(f"      GROUP {int(clip['item_group'])}")
+    lines.extend([
+        f"      IGUID {new_rpp_guid()}",
+        f"      IID {item_index}",
+        f"      NAME {rpp_quote(item_name)}",
+        "      VOLPAN 1 0 1 -1",
+        f"      SOFFS {format_rpp_number(clip.get('source_offset_seconds'))}",
+        "      PLAYRATE 1 1 0 -1 0 0.0025",
+        f"      CHANMODE {int(clip.get('channel_mode', 0))}",
+        f"      GUID {new_rpp_guid()}",
+    ])
+    if not clip.get("source_less"):
+        lines.extend([
+            f"      <SOURCE {source_type_for_path(source_path)}",
+            f"        FILE {rpp_quote(source_path)}",
+            "      >",
+        ])
+    gain_envelope = clip.get("gain_envelope")
+    if gain_envelope:
+        # With no VOLTYPE field, REAPER reads point values as linear amplitude.
+        lines.extend([
+            "      <VOLENV",
+            "        ACT 1 -1",
+            "        VIS 1 1 1",
+            "        LANEHEIGHT 0 0",
+            "        ARM 0",
+            "        DEFSHAPE 0 -1 -1",
+        ])
+        for time, gain in gain_envelope:
+            lines.append(f"        PT {format_rpp_number(time)} {format_rpp_number(gain)} 0")
+        lines.append("      >")
+    lines.append("    >")
+    return lines
+
+
 def write_rpp(timeline: Timeline, output_rpp: Path) -> None:
     output_rpp = Path(output_rpp)
     lines: List[str] = [
@@ -171,15 +213,15 @@ def write_rpp(timeline: Timeline, output_rpp: Path) -> None:
         ])
 
     item_index = 1
-    source_colors: Dict[str, int] = {}
-    groups = group_tracks_by_composition(sorted_tracks(timeline))
+    groups = group_tracks_by_composition(timeline.get("tracks", []))
     # More than one composition means unrelated timelines in one project, so
     # each gets its own folder. Every composition starts at 0:00 - offsetting
     # them against each other would invent an arrangement the AAF never stated.
     use_folders = len(groups) > 1
 
-    for group_name, group_tracks in groups:
+    for group_tracks in groups:
         if use_folders:
+            group_name = group_tracks[0].get("composition")
             lines.extend(track_header_lines(group_name or "Composition", "1 1"))
             lines.append("  >")
 
@@ -192,65 +234,11 @@ def write_rpp(timeline: Timeline, output_rpp: Path) -> None:
                     track.get("pan", 0.0),
                 )
             )
+            if track.get("track_group"):
+                lines.append(stereo_group_line(track["track_group"]))
 
             for clip in track.get("clips", []):
-                source_path = str(clip.get("source_path") or "")
-                source_type = source_type_for_path(source_path)
-                item_name = sanitize_name(clip.get("name"), Path(source_path).name or "AAF clip")
-                fade_in = format_rpp_number(clip.get("fade_in_seconds"))
-                fade_out = format_rpp_number(clip.get("fade_out_seconds"))
-                lines.extend([
-                    "    <ITEM",
-                    f"      POSITION {format_rpp_number(clip.get('position_seconds'))}",
-                    "      SNAPOFFS 0",
-                    f"      LENGTH {format_rpp_number(clip.get('length_seconds'))}",
-                    "      LOOP 1",
-                    "      ALLTAKES 0",
-                    f"      FADEIN 1 {fade_in} 0 1 0 0 0",
-                    f"      FADEOUT 1 {fade_out} 0 1 0 0 0",
-                    "      MUTE 0 0",
-                    "      SEL 0",
-                ])
-                if source_path and not clip.get("source_less"):
-                    color_key = str(Path(source_path))
-                    if color_key not in source_colors:
-                        red, green, blue = SOURCE_PALETTE[len(source_colors) % len(SOURCE_PALETTE)]
-                        # Match the win64 RPP header's native color order.
-                        source_colors[color_key] = 0x1000000 | red | (green << 8) | (blue << 16)
-                    lines.append(f"      COLOR {source_colors[color_key]}")
-                if clip.get("item_group"):
-                    lines.append(f"      GROUP {int(clip['item_group'])}")
-                lines.extend([
-                    f"      IGUID {new_rpp_guid()}",
-                    f"      IID {item_index}",
-                    f"      NAME {rpp_quote(item_name)}",
-                    "      VOLPAN 1 0 1 -1",
-                    f"      SOFFS {format_rpp_number(clip.get('source_offset_seconds'))}",
-                    "      PLAYRATE 1 1 0 -1 0 0.0025",
-                    f"      CHANMODE {int(clip.get('channel_mode', 0))}",
-                    f"      GUID {new_rpp_guid()}",
-                ])
-                if not clip.get("source_less"):
-                    lines.extend([
-                        f"      <SOURCE {source_type}",
-                        f"        FILE {rpp_quote(source_path)}",
-                        "      >",
-                    ])
-                gain_envelope = clip.get("gain_envelope")
-                if gain_envelope:
-                    # With no VOLTYPE field, REAPER reads point values as linear amplitude.
-                    lines.extend([
-                        "      <VOLENV",
-                        "        ACT 1 -1",
-                        "        VIS 1 1 1",
-                        "        LANEHEIGHT 0 0",
-                        "        ARM 0",
-                        "        DEFSHAPE 0 -1 -1",
-                    ])
-                    for time, gain in gain_envelope:
-                        lines.append(f"        PT {format_rpp_number(time)} {format_rpp_number(gain)} 0")
-                    lines.append("      >")
-                lines.append("    >")
+                lines.extend(item_lines(clip, item_index))
                 item_index += 1
 
             lines.append("  >")
@@ -263,7 +251,7 @@ def build_report(timeline: Timeline, output_rpp: Path) -> Dict[str, Any]:
     tracks = timeline.get("tracks", [])
     item_count = sum(len(track.get("clips", [])) for track in tracks)
     transitions = timeline.get("transitions", [])
-    composition_count = len(timeline.get("compositions", []))
+    composition_count = len(group_tracks_by_composition(tracks))
     folder_track_count = composition_count if composition_count > 1 else 0
     source_recordings = {}
     for track in tracks:

@@ -33,11 +33,11 @@ def parse_named_values(values: Iterable[str]) -> Dict[str, str]:
 
 def identification_text(path: Path) -> str:
     with aaf2.open(str(path), "r") as aaf_file:
-        fields: List[str] = []
-        for identification in aaf_file.header["IdentificationList"].value:
-            for key in ("CompanyName", "ProductName", "ProductVersionString"):
-                fields.append(str(identification.getvalue(key, "") or ""))
-    return " ".join(fields).lower()
+        return " ".join(
+            str(identification.getvalue(key, "") or "")
+            for identification in aaf_file.header["IdentificationList"].value
+            for key in ("CompanyName", "ProductName", "ProductVersionString")
+        ).lower()
 
 
 def assert_vendor(path: Path, vendor: str) -> None:

@@ -71,7 +71,7 @@ def load_channel_map(path: Any) -> Dict[str, Dict[str, int]]:
     """
     if not path:
         return {}
-    with open(str(path), "r", encoding="utf-8") as handle:
+    with Path(path).open("r", encoding="utf-8") as handle:
         raw = json.load(handle)
     if not isinstance(raw, dict):
         raise ValueError("Channel map must be a JSON object keyed by source file.")
@@ -83,18 +83,14 @@ def load_channel_map(path: Any) -> Dict[str, Dict[str, int]]:
         source_key = str(source).lower()
         result[source_key] = {}
         for track, raw_channel in mapping.items():
-            if isinstance(raw_channel, bool):
-                raise ValueError(f"Channel for {source!r} / {track!r} must be an integer.")
+            text = str(raw_channel).strip()
+            error = f"Channel for {source!r} / {track!r} must be an integer."
             try:
-                channel = int(raw_channel)
-            except (TypeError, ValueError):
-                raise ValueError(
-                    f"Channel for {source!r} / {track!r} must be an integer."
-                )
-            if str(raw_channel).strip() != str(channel):
-                raise ValueError(
-                    f"Channel for {source!r} / {track!r} must be an integer."
-                )
+                channel = int(text)
+            except ValueError as exc:
+                raise ValueError(error) from exc
+            if text != str(channel):
+                raise ValueError(error)
             if not 1 <= channel <= 64:
                 raise ValueError(
                     f"Channel for {source!r} / {track!r} must be in the range 1..64."
@@ -450,7 +446,6 @@ def resolve_media(
     ) -> List[str]:
         compatible: List[str] = []
         for candidate in candidates:
-            candidate_metadata = probe(candidate)
             mismatches, accepted_duration = candidate_compatibility(candidate, clip)
             if mismatches:
                 metadata_mismatches.append({
@@ -467,7 +462,7 @@ def resolve_media(
                     track_name,
                     wanted,
                     candidate,
-                    candidate_metadata.get("duration_seconds"),
+                    probe(candidate).get("duration_seconds"),
                 )
         return compatible
 
@@ -478,8 +473,6 @@ def resolve_media(
             name = original_source.name
             local = None
             matched_by_stem = False
-            ambiguous_candidates: List[str] = []
-            match_kind = "file_name"
             explicit = (
                 mapped_media_path(media_map, original_path)
                 if not clip.get("source_less")
@@ -516,32 +509,28 @@ def resolve_media(
                     probe(explicit).get("duration_seconds"),
                 )
             elif clip.get("has_locator", True):
-                name_candidates = compatible_candidates(
+                match_kind = "file_name"
+                candidates = compatible_candidates(
                     by_name.get(name.lower(), []), clip, track["name"], name
                 )
-                local = name_candidates[0] if len(name_candidates) == 1 else None
-                ambiguous_candidates = name_candidates if len(name_candidates) > 1 else []
-                if not name_candidates:
-                    stem_candidates = compatible_candidates(
+                if not candidates:
+                    match_kind = "stem"
+                    candidates = compatible_candidates(
                         by_stem.get(original_source.stem.lower(), []),
                         clip,
                         track["name"],
                         name,
                     )
-                    local = stem_candidates[0] if len(stem_candidates) == 1 else None
-                    matched_by_stem = local is not None
-                    ambiguous_candidates = (
-                        stem_candidates if len(stem_candidates) > 1 else []
-                    )
-                    match_kind = "stem"
-
-            if ambiguous_candidates:
-                ambiguous_matches.append({
-                    "track": track["name"],
-                    "wanted": name,
-                    "match_kind": match_kind,
-                    "candidates": ambiguous_candidates,
-                })
+                if len(candidates) == 1:
+                    local = candidates[0]
+                    matched_by_stem = match_kind == "stem"
+                elif candidates:
+                    ambiguous_matches.append({
+                        "track": track["name"],
+                        "wanted": name,
+                        "match_kind": match_kind,
+                        "candidates": candidates,
+                    })
 
             if local and local != clip["source_path"]:
                 clip["original_source_path"] = clip["source_path"]

@@ -10,8 +10,8 @@
 - Added inferred hard-left/right pan for Avid split-mono track pairs, since
   Media Composer does not export its default track pan. Disable with
   `--no-infer-stereo-pairs`.
-- Grouped each recovered split-mono clip pair as one REAPER item group, so the
-  two halves stay linked while editing.
+- Linked Volume, Mute, Solo and Media/Razor Edit in both directions for each
+  inferred stereo pair using REAPER track groups. Pan stays independent.
 - Fixed inferred pan overriding a track pan the AAF does carry: automation, an
   out-of-range value and conflicting nested pans all leave no single pan value,
   which is no longer read as "this track has no pan".
@@ -24,9 +24,12 @@
   `Mono Audio Gain` automation, including effects identified by AAF ID alone.
 - Reported empty CLI conversions as errors while keeping the diagnostic JSON
   report and preserving any existing project file.
-- Added source-based item colors and source recording names and IDs to the
-  report. Preserved composition timecode and set the RPP frame rate and offset
-  when the AAF supplies one compatible timecode segment.
+- Preserved explicit AAF clip colors and left uncolored items at the REAPER default.
+- Added source recording names and IDs to the report. Preserved composition timecode
+  and set the RPP frame rate and offset when the AAF supplies one compatible segment.
+- Kept same-named compositions in separate folders and counted only folders
+  actually written to the project.
+- Preserved dots in default output names and skipped existing report files.
 
 ## 0.6.0 - 2026-08-23
 

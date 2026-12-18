@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import sys
 import traceback
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from aaf_to_rpp_lib import (
@@ -55,8 +55,7 @@ def parse_args(argv):
         "--no-infer-stereo-pairs",
         action="store_false",
         dest="infer_stereo_pairs",
-        help="Leave track pan centred instead of hard-panning split-mono Avid "
-             "pairs whose clips, source names and channel numbers all match.",
+        help="Disable automatic hard panning and track grouping for split-mono Avid pairs.",
     )
     parser.add_argument(
         "--status",
@@ -98,14 +97,10 @@ def report_output_lines(report):
         f"warnings={len(report['warnings'])}",
         f"unsupported={len(report['unsupported'])}",
     ]
-    for substitution in media.get("format_substitutions", []):
-        lines.append(
-            "media_format_substitution={} -> {} | items={}".format(
-                substitution["wanted"],
-                substitution["used"],
-                substitution["items"],
-            )
-        )
+    lines.extend(
+        f"media_format_substitution={entry['wanted']} -> {entry['used']} | items={entry['items']}"
+        for entry in media.get("format_substitutions", [])
+    )
     return lines
 
 
@@ -175,11 +170,8 @@ def main(argv=None):
     if args.log:
         log_path = Path(args.log)
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("w", encoding="utf-8") as log_handle:
-            with contextlib.redirect_stdout(log_handle), contextlib.redirect_stderr(
-                log_handle
-            ):
-                return run(args)
+        with log_path.open("w", encoding="utf-8") as log, redirect_stdout(log), redirect_stderr(log):
+            return run(args)
     return run(args)
 
 

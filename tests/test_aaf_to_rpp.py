@@ -23,6 +23,7 @@ from aaf_to_rpp_lib import (
     AUTO_COMPOSITION,
     audio_slot_channel_index,
     convert_aaf_to_rpp,
+    default_output_paths,
     file_url_to_path,
     list_compositions,
     load_channel_map,
@@ -51,6 +52,12 @@ def write_wav(path: Path, seconds: float = 1) -> None:
         wav.writeframes(b"\x00\x00\x00\x00" * int(48000 * seconds))
 
 
+def set_clip_color(f, clip, rgb):
+    for channel, value in zip("RGB", rgb):
+        tag = f.create.TaggedValue("_COLOR_" + channel, value)
+        clip["ComponentAttributeList"].append(tag)
+
+
 def create_linked_audio_aaf(
     aaf_path: Path,
     media_path: Path,
@@ -58,6 +65,7 @@ def create_linked_audio_aaf(
     *,
     gain_auid: str = "22222222-2222-2222-2222-222222222222",
     timeline_kind: str = "sound",
+    channel_colors=None,
 ) -> None:
     with aaf2.open(str(aaf_path), "w") as f:
         source_mob = f.create.SourceMob("Dialogue Source")
@@ -110,6 +118,9 @@ def create_linked_audio_aaf(
         second_comp_clip.slot = second_master_slot
         second_comp_clip.start = 0
         second_comp_clip.length = 48000
+        if channel_colors:
+            set_clip_color(f, comp_clip, channel_colors[0])
+            set_clip_color(f, second_comp_clip, channel_colors[1])
 
         combiner_def = f.create.OperationDef(
             "11111111-1111-1111-1111-111111111111",
@@ -615,16 +626,17 @@ class StereoPairInferenceTests(unittest.TestCase):
         self.assertNotIn("pan", tracks[0])
         self.assertEqual(tracks[0]["pan_source"], "centered_no_match")
 
-    def test_paired_clips_are_grouped_for_linked_editing(self) -> None:
+    def test_stereo_pair_uses_one_track_group_without_item_groups(self) -> None:
         tracks = self.pair_tracks()
 
         report = infer_stereo_pair_pans(tracks)
 
-        left_groups = [clip["item_group"] for clip in tracks[0]["clips"]]
-        right_groups = [clip["item_group"] for clip in tracks[1]["clips"]]
-        self.assertEqual(left_groups, right_groups)
-        self.assertEqual(len(set(left_groups)), len(left_groups))
-        self.assertEqual(report[0]["item_groups"], left_groups)
+        self.assertEqual([track["track_group"] for track in tracks], [1, 1])
+        self.assertEqual(report[0]["track_group"], 1)
+        self.assertEqual(report[0]["item_groups"], [])
+        for track in tracks:
+            for clip in track["clips"]:
+                self.assertNotIn("item_group", clip)
 
     def test_rejected_pairs_are_not_grouped(self) -> None:
         tracks = self.pair_tracks()
@@ -633,6 +645,7 @@ class StereoPairInferenceTests(unittest.TestCase):
         infer_stereo_pair_pans(tracks)
 
         for track in tracks:
+            self.assertNotIn("track_group", track)
             for clip in track["clips"]:
                 self.assertNotIn("item_group", clip)
 
@@ -642,13 +655,17 @@ class StereoPairInferenceTests(unittest.TestCase):
             self.track("A", 4, [("other_2_OP22.aif", 0.0, 1.0)]),
         ]
 
-        infer_stereo_pair_pans(tracks)
+        other = self.pair_tracks()
+        for track in other:
+            track["composition"] = "Second reel"
+        tracks.extend(other)
+        report = infer_stereo_pair_pans(tracks)
+        self.assertEqual([track["track_group"] for track in tracks], [1, 1, 2, 2, 3, 3])
+        self.assertEqual([pair["track_group"] for pair in report], [1, 2, 3])
 
-        groups = [clip["item_group"] for track in tracks for clip in track["clips"]]
-        self.assertEqual(len(set(groups)), 3)
-
-    def test_group_is_written_into_the_rpp_item(self) -> None:
+    def test_stereo_group_is_written_on_tracks_only(self) -> None:
         tracks = self.pair_tracks()
+        tracks.append(self.track("Mono", 3, [("other.wav", 9.0, 1.0)]))
         infer_stereo_pair_pans(tracks)
         timeline = {
             "input_aaf": "memory.aaf",
@@ -662,8 +679,48 @@ class StereoPairInferenceTests(unittest.TestCase):
             write_rpp(timeline, rpp)
             text = rpp.read_text(encoding="utf-8")
 
-        self.assertIn("      SEL 0\n      GROUP 1\n      IGUID ", text)
-        self.assertEqual(text.count("\n      GROUP "), 4)
+        self.assertNotIn("\n      GROUP ", text)
+        left, right, mono = text.split("\n  <TRACK ")[1:]
+        for side in (left, right):
+            flags = next(line for line in side.splitlines() if "GROUP_FLAGS " in line)
+            self.assertEqual(flags.split()[0], "GROUP_FLAGS")
+            fields = list(map(int, flags.split()[1:]))
+            self.assertEqual(len(fields), 25)
+            self.assertEqual(
+                {i: v for i, v in enumerate(fields, 1) if v},
+                {1: 1, 2: 1, 5: 1, 6: 1, 7: 1, 8: 1, 24: 1, 25: 1},
+            )
+        self.assertNotIn("    GROUP_FLAGS", mono)
+
+    def test_group_banks_never_wrap_around_to_another_stereo_pair(self) -> None:
+        tracks = []
+        for index in range(129):
+            pair = self.pair_tracks()
+            for track in pair:
+                track["composition_index"] = index
+            tracks.extend(pair)
+        report = infer_stereo_pair_pans(tracks)
+        self.assertEqual(report[-1]["grouping_skipped"], "track_group_limit")
+        self.assertEqual([track["pan"] for track in tracks[-2:]], [-1.0, 1.0])
+        self.assertTrue(all("track_group" not in track for track in tracks[-2:]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rpp = Path(tmp) / "banks.rpp"
+            write_rpp({"tracks": tracks}, rpp)
+            lines = rpp.read_text(encoding="utf-8").splitlines()
+        groups = [line.split() for line in lines if line.startswith("    GROUP_FLAGS")]
+        self.assertEqual(len(groups), 256)
+        for group, key, mask in [
+            (32, "GROUP_FLAGS", "2147483648"),
+            (33, "GROUP_FLAGS_HIGH", "1"),
+            (65, "GROUP_FLAGS2", "1"),
+            (97, "GROUP_FLAGS2_HIGH", "1"),
+            (128, "GROUP_FLAGS2_HIGH", "2147483648"),
+        ]:
+            left, right = groups[2 * group - 2:2 * group]
+            self.assertEqual(left, right)
+            self.assertEqual(left[0], key)
+            self.assertEqual(left[1:3] + left[5:9] + left[24:26], [mask] * 8)
 
     def test_pairs_are_scoped_to_their_composition(self) -> None:
         tracks = self.pair_tracks()
@@ -1226,9 +1283,8 @@ class MediaResolutionTests(unittest.TestCase):
                 path.write_text(
                     json.dumps({"take.wav": {"Audio 2": value}}), encoding="utf-8"
                 )
-                with self.subTest(value=value):
-                    with self.assertRaises(ValueError):
-                        load_channel_map(path)
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    load_channel_map(path)
 
     def test_channel_override_must_exist_in_the_source(self) -> None:
         item = clip("vo", r"X:\gone\Kom-1.WAV", channels=(1,), mode=3)
@@ -1271,6 +1327,27 @@ class MultiCompositionTests(unittest.TestCase):
     def test_multiple_compositions_require_an_explicit_choice(self) -> None:
         with self.assertRaisesRegex(ValueError, "--composition all explicitly"):
             convert_aaf_to_rpp(self.aaf, self.rpp, self.report_path)
+
+    def test_same_named_compositions_keep_separate_folders(self) -> None:
+        with aaf2.open(str(self.aaf), "rw") as f:
+            for composition in f.content.toplevel():
+                composition.name = "Reel"
+
+        report = convert_aaf_to_rpp(self.aaf, self.rpp, self.report_path, "all")
+        text = self.rpp.read_text(encoding="utf-8")
+        self.assertEqual(text.count("    ISBUS 1 1\n"), 2)
+        self.assertEqual(text.count("    ISBUS 2 -1\n"), 2)
+        self.assertEqual(text.count("  <TRACK "), report["rpp_tracks"])
+
+    def test_empty_composition_does_not_inflate_reported_track_count(self) -> None:
+        with aaf2.open(str(self.aaf), "rw") as f:
+            _, second = f.content.toplevel()
+            second.slots.clear()
+
+        report = convert_aaf_to_rpp(self.aaf, self.rpp, self.report_path, "all")
+        text = self.rpp.read_text(encoding="utf-8")
+        self.assertEqual(report["rpp_tracks"], 1)
+        self.assertEqual(text.count("  <TRACK "), report["rpp_tracks"])
 
     def test_selecting_one_composition_leaves_the_other_out(self) -> None:
         report = convert_aaf_to_rpp(self.aaf, self.rpp, self.report_path, "Reel B")
@@ -1341,6 +1418,16 @@ class MultiCompositionTests(unittest.TestCase):
 
 
 class AafToRppTests(unittest.TestCase):
+    def test_default_paths_preserve_dots_and_skip_existing_reports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            aaf = root / "Сцена.v2.aaf"
+            (root / "Сцена.v2_from_aaf.report.json").touch()
+            (root / "Сцена.v2_from_aaf_001.rpp").touch()
+            rpp, report = default_output_paths(aaf)
+            self.assertEqual(rpp.name, "Сцена.v2_from_aaf_002.rpp")
+            self.assertEqual(report.name, "Сцена.v2_from_aaf_002.report.json")
+
     def test_timecode_and_recording_identity_survive_conversion(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1367,22 +1454,52 @@ class AafToRppTests(unittest.TestCase):
         self.assertEqual(report["project_timecode"]["offset_seconds"], 3600)
         self.assertEqual({source["mob_name"] for source in report["source_recordings"]}, {"Dialogue Clip"})
 
-    def test_item_colors_follow_linked_recordings_across_tracks(self) -> None:
-        clip = {"position_seconds": 1, "length_seconds": 1, "source_path": "audio/one.wav"}
-        timeline = {"tracks": [
-            {"name": "A1", "clips": [clip, dict(clip, source_path="audio/two.wav")]},
-            {"name": "A2", "clips": [clip, dict(clip, source_path="", source_less=True)]},
-        ]}
+    def test_only_explicit_aaf_clip_colors_override_reaper_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            rpp = Path(tmp) / "colors.rpp"
-            write_rpp(timeline, rpp)
-            text = rpp.read_text(encoding="utf-8")
+            root = Path(tmp)
+            media = root / "take.wav"
+            aaf = root / "colors.aaf"
+            rpp = root / "colors.rpp"
+            write_mono_wav(media, seconds=10)
+            with aaf2.open(str(aaf), "w") as f:
+                master, slot = add_mono_source(f, "Take", media)
+                comp = f.create.CompositionMob("Colors")
+                comp.usage = "Usage_TopLevel"
+                f.content.mobs.append(comp)
+                sequence = comp.create_sound_slot(edit_rate=48000).segment
+                for rgb in [(65535, 32768, 0), (), (0, 0, 0), (0, 65535), (0, -1, 0), (0, 0, 65535)]:
+                    clip = f.create.SourceClip(media_kind="sound")
+                    clip.mob = master
+                    clip.slot = slot
+                    clip.start = 0
+                    clip.length = 48000
+                    set_clip_color(f, clip, rgb)
+                    sequence.components.append(clip)
 
-        colors = [int(line.split()[1]) for line in text.splitlines() if line.startswith("      COLOR ")]
-        self.assertEqual(len(colors), 3)
-        self.assertEqual(colors[0], colors[2])
-        self.assertNotEqual(colors[0], colors[1])
-        self.assertTrue(all(color & 0x1000000 for color in colors))
+            convert_aaf_to_rpp(aaf, rpp, root / "colors.report.json")
+            items = rpp.read_text(encoding="utf-8").split("    <ITEM\n")[1:]
+
+        colors = [
+            [int(line.split()[1]) for line in item.splitlines() if line.startswith("      COLOR ")]
+            for item in items
+        ]
+        self.assertEqual(colors, [[0x10080FF], [], [0x1000000], [], [], [0x1FF0000]])
+
+    def test_combined_channels_use_only_an_unambiguous_clip_color(self) -> None:
+        red, blue = (65535, 0, 0), (0, 0, 65535)
+        for channels, expected in [((red, red), [0x10000FF]), (((), blue), [0x1FF0000]), ((red, blue), [])]:
+            with self.subTest(channels=channels), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                media = root / "stereo.wav"
+                aaf = root / "stereo.aaf"
+                rpp = root / "stereo.rpp"
+                write_wav(media)
+                create_linked_audio_aaf(aaf, media, channel_colors=channels)
+                convert_aaf_to_rpp(aaf, rpp, root / "stereo.report.json")
+                lines = rpp.read_text(encoding="utf-8").splitlines()
+                self.assertIn("      CHANMODE 67", lines)
+                colors = [int(line.split()[1]) for line in lines if line.startswith("      COLOR ")]
+                self.assertEqual(colors, expected)
 
     def test_linear_mono_gain_is_written_as_a_take_volume_envelope(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1477,15 +1594,10 @@ class AafToRppTests(unittest.TestCase):
             self.assertEqual(report["items"], 0)
             self.assertEqual(report["unsupported"][0]["unsupported_operations"], ["Audio Timewarp"])
 
+    @mock.patch.object(sys, "argv", ["aaf_to_rpp.py", "--input", "unexpected.aaf"])
     def test_cli_empty_argv_does_not_fall_back_to_process_arguments(self) -> None:
-        original_argv = sys.argv
-        sys.argv = ["aaf_to_rpp.py", "--input", "unexpected.aaf"]
-        try:
-            with contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit) as raised:
-                    cli_main([])
-        finally:
-            sys.argv = original_argv
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            cli_main([])
 
         self.assertEqual(raised.exception.code, 2)
 
@@ -1707,6 +1819,7 @@ class AafToRppTests(unittest.TestCase):
         self.assertIn("LENGTH 1", rpp_text)
         self.assertIn("SOFFS 0.5", rpp_text)
         self.assertIn("CHANMODE 67", rpp_text)
+        self.assertNotIn("      COLOR ", rpp_text)
         self.assertIn(str(media), rpp_text)
 
     def test_nested_source_sequence_uses_component_local_offset(self) -> None:
