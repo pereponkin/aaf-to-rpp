@@ -27,8 +27,6 @@ def run_windows_setup(exe):
 
     ui = c.WinDLL("user32")
     callback = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
-    ui.GetDlgItem.restype = w.HWND
-    ui.GetDlgItem.argtypes = [w.HWND, c.c_int]
     ui.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
     ui.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
     ui.SendMessageTimeoutW.argtypes = [
@@ -79,14 +77,16 @@ def run_windows_setup(exe):
             kind.value,
             [(i, text[:100]) for i, text in controls.values()][:12],
         )
-        buttons = {i: handle for handle, (i, _) in controls.items()}
-        if 6 in buttons and 7 in buttons and "pyaaf2" in body:
-            button = 6  # IDYES
-        elif 1 in buttons and "REAPER" in body:
-            button = 1  # IDOK
+        buttons = {
+            text.replace("&", "").casefold(): handle for handle, (_, text) in controls.items()
+        }
+        if "yes" in buttons and "no" in buttons and "pyaaf2" in body:
+            button = buttons["yes"]
+        elif "ok" in buttons and "REAPER" in body:
+            button = buttons["ok"]
         else:
             return True
-        ui.PostMessageW(buttons[button], 0x00F5, 0, 0)  # BM_CLICK
+        ui.PostMessageW(button, 0x00F5, 0, 0)  # BM_CLICK
         return True
 
     proc = subprocess.Popen([exe, "/SP-", "/VERYSILENT", "/NORESTART", "/LOG=install.log"])
