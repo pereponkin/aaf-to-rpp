@@ -40,32 +40,71 @@ def run_windows_setup(exe):
         w.UINT,
         c.c_void_p,
     ]
+    ui.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
+    ui.GetDlgCtrlID.argtypes = [w.HWND]
+    ui.IsWindowVisible.argtypes = [w.HWND]
+    ui.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
+    ui.EnumChildWindows.argtypes = [w.HWND, callback, w.LPARAM]
     seen = set()
+    controls = {}
+    installer_pids = set()
+
+    @callback
+    def collect(child, _):
+        text = c.create_unicode_buffer(2048)
+        ui.SendMessageTimeoutW(child, 13, len(text), text, 2, 500, None)
+        controls[child] = (ui.GetDlgCtrlID(child), text.value)
+        return True
 
     @callback
     def answer(hwnd, _):
+        pid = w.DWORD()
+        ui.GetWindowThreadProcessId(hwnd, c.byref(pid))
+        if pid.value not in installer_pids or not ui.IsWindowVisible(hwnd):
+            return True
         title = c.create_unicode_buffer(256)
         ui.GetWindowTextW(hwnd, title, len(title))
-        if "AAF to RPP" not in title.value or hwnd in seen:
+        controls.clear()
+        ui.EnumChildWindows(hwnd, collect, 0)
+        body = " ".join(text for _, text in controls.values())
+        key = (hwnd, body)
+        if key in seen:
             return True
-        text = c.create_unicode_buffer(2048)
-        label = ui.GetDlgItem(hwnd, 65535) or ui.GetDlgItem(hwnd, -1)
-        if label:
-            ui.SendMessageTimeoutW(label, 13, len(text), text, 2, 500, None)
-        if ui.GetDlgItem(hwnd, 6) and ui.GetDlgItem(hwnd, 7) and "pyaaf2" in text.value:
+        seen.add(key)
+        kind = c.create_unicode_buffer(80)
+        ui.GetClassNameW(hwnd, kind, len(kind))
+        print(
+            "Setup window:",
+            title.value,
+            kind.value,
+            [(i, text[:100]) for i, text in controls.values()][:12],
+        )
+        buttons = {i: handle for handle, (i, _) in controls.items()}
+        if 6 in buttons and 7 in buttons and "pyaaf2" in body:
             button = 6  # IDYES
-        elif ui.GetDlgItem(hwnd, 1) and "REAPER" in text.value:
+        elif 1 in buttons and "REAPER" in body:
             button = 1  # IDOK
         else:
             return True
-        print("Setup dialog:", title.value, text.value[:300])
-        ui.PostMessageW(hwnd, 0x0111, button, ui.GetDlgItem(hwnd, button))
-        seen.add(hwnd)
+        ui.PostMessageW(buttons[button], 0x00F5, 0, 0)  # BM_CLICK
         return True
 
     proc = subprocess.Popen([exe, "/SP-", "/VERYSILENT", "/NORESTART", "/LOG=install.log"])
-    deadline = time.monotonic() + 150
+    installer_pids.add(proc.pid)
+    deadline = time.monotonic() + 90
     while proc.poll() is None and time.monotonic() < deadline:
+        if len(installer_pids) == 1:
+            children = subprocess.check_output(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-Command",
+                    f"(Get-CimInstance Win32_Process -Filter 'ParentProcessId={proc.pid}').ProcessId",
+                ],
+                text=True,
+            )
+            installer_pids.update(int(p) for p in children.split())
+            print("Installer process IDs:", installer_pids)
         ui.EnumWindows(answer, 0)
         time.sleep(0.4)
     if proc.poll() != 0:
