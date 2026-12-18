@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 - 2026-12-19
+
+- Fixed Python version detection in the macOS installer for paths with spaces.
 
 - Fixed AIFF items loading offline in REAPER: `.aif`, `.aiff`, and `.aifc`
   now use the `WAVE` source type, which is what REAPER itself writes.

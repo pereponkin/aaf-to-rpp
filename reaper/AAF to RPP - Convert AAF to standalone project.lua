@@ -1,7 +1,7 @@
 --[[
   ReaScript Name: AAF to RPP - Convert AAF to standalone project
   Author: pereponkin and contributors
-  Version: 0.6.0
+  Version: 0.7.0
   About:
     Converts a linked-audio AAF into a standalone REAPER RPP project using
     the bundled Python converter, then opens the generated project.

@@ -3,7 +3,7 @@
 set -u
 
 APP_NAME="AAF to RPP"
-VERSION="0.6.0"
+VERSION="0.7.0"
 PYAAF2_VERSION="1.7.1"
 ACTION_ID="RS5734cc74400a75906e1398bdb0a5295e7fa842ae"
 ACTION_FILE="AAF to RPP - Convert AAF to standalone project.lua"
@@ -199,7 +199,7 @@ fi
 cat > "$APP_DIR/runtime.ini" <<EOF
 [python]
 executable=$VENV_PYTHON
-version=$($VENV_PYTHON -c 'import platform; print(platform.python_version())')
+version=$("$VENV_PYTHON" -c 'import platform; print(platform.python_version())')
 pyaaf2=$PYAAF2_VERSION
 EOF
 

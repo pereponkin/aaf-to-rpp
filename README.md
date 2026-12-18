@@ -312,6 +312,12 @@ a synthetic file cannot silently stand in for Premiere, Nuendo, or Resolve.
 - Embedded media extraction, other FX and automation, video, and
   import-into-current-project are intentionally out of scope.
 
+## Contributors
+
+- [pereponkin](https://github.com/pereponkin) — author and maintainer.
+- OpenAI Codex (AI coding assistant) — helped implement AAF clip colors and
+  split-mono track grouping, test conversions in REAPER, and prepare the installers.
+
 ## Credits and licenses
 
 AAF parsing is provided by
